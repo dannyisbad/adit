@@ -10,6 +10,7 @@ using Adit.Core.Utilities;
 using Adit.Daemon;
 using Adit.Daemon.Services;
 using Microsoft.Extensions.FileProviders;
+using Microsoft.AspNetCore.HostFiltering;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Windows.Devices.Enumeration;
 var eventJsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
@@ -23,6 +24,16 @@ if (builderArgs is null)
 var builder = WebApplication.CreateBuilder(builderArgs);
 
 builder.WebHost.ConfigureKestrel(options => ConfigureLoopbackBinding(options, daemonOptions.ListenUri));
+
+// Enforced in code rather than left to appsettings.json alone. Host filtering is what stops a
+// DNS-rebinding page reaching a loopback-bound daemon: the browser treats the rebound name as
+// same-origin, so the Origin check cannot see it, and every GET endpoint would be readable.
+builder.Services.PostConfigure<HostFilteringOptions>(
+    options => options.AllowedHosts = ["localhost", "127.0.0.1", "[::1]"]);
+
+// Request URLs are logged at Information by default, and /v1/ws and /v1/events accept
+// ?access_token=. Without this the bearer token is printed to stdout on every connection.
+builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
 builder.Services.AddSingleton(daemonOptions);
 builder.Services.AddSingleton<DeviceCatalog>();
 builder.Services.AddSingleton<BluetoothPairingService>();
