@@ -20,6 +20,8 @@ building the transport layer, and everything in between), see the
 - SMS/iMessage send and receive via MAP, with live MNS push events
 - Contact sync via PBAP, with normalized phone number resolution
 - iOS notification streaming and action execution via ANCS (beta)
+- Native Windows toasts for incoming iPhone notifications, cleared from the
+  Windows notification centre when you dismiss them on the phone
 - Stable local conversation and message IDs (`th_...` / `msg_...`)
 - SQLite cache with background sync, fusion coordinator, raw observation persistence
 - REST API with endpoints for messaging, contacts, notifications, sync, health, diagnostics
@@ -53,6 +55,7 @@ src/Adit.Daemon        ASP.NET Core HTTP API, sync engine, SQLite cache
       +-- SqliteCacheStore          messages, contacts, notifications, observations
       +-- DeviceSyncService         background MAP/PBAP sync orchestration
       +-- FusionCoordinator         per-device mutation serialization
+      +-- WindowsToastNotifier      ANCS notifications -> Windows toasts
 
 web/                   React 19 + TypeScript + Tailwind v4 + Vite (WIP)
 src/Adit.Probe         protocol reverse-engineering lab
@@ -104,6 +107,28 @@ dotnet run --project src\Adit.Daemon -- serve
 
 The daemon binds to `http://127.0.0.1:5037` (localhost only). The frontend is
 served at the same address if `web/dist` was built.
+
+## Windows notifications
+
+Once ANCS is enabled, incoming iPhone notifications are raised as native Windows
+toasts, so they land in the notification centre rather than only in the API and
+web UI. Dismissing a notification on the phone withdraws its toast on the PC.
+
+Verify delivery without waiting for your phone:
+
+```powershell
+dotnet run --project src\Adit.Daemon -- toast-test
+```
+
+The daemon runs unpackaged, so on the first toast it registers an
+AppUserModelID for itself: a Start Menu shortcut carrying
+`System.AppUserModel.ID`, plus an `HKCU\SOFTWARE\Classes\AppUserModelId\Adit.Daemon`
+key holding the display name. Windows requires both before it will accept
+toasts from an unpackaged process. After that, Adit appears under
+**Settings > System > Notifications** like any other app, where you can mute it
+or change how it behaves.
+
+Set `ADIT_ENABLE_WINDOWS_TOASTS=false` to keep notifications API-only.
 
 ## Security Model
 
@@ -165,6 +190,7 @@ All SDKs wrap the local daemon API. None speak Bluetooth directly.
 | `ADIT_URL` | `http://127.0.0.1:5037` | Daemon bind address (localhost only) |
 | `ADIT_AUTH_TOKEN` | unset | Optional bearer token for SDKs, CLI tools, MCP, and other non-browser API clients |
 | `ADIT_AUTO_EVICT_PHONE_LINK` | `true` (post-bootstrap) | Evict Phone Link to claim MAP/PBAP |
+| `ADIT_ENABLE_WINDOWS_TOASTS` | `true` | Mirror ANCS notifications into the Windows notification centre |
 | `ADIT_ENCRYPT_DB_AT_REST` | `true` | Windows EFS encryption for SQLite cache |
 | `ADIT_ENABLE_LEARNED_THREAD_CHOOSER` | `false` | Experimental ML thread routing. Weights are stored with [Git LFS](https://git-lfs.com) — run `git lfs pull` after cloning. |
 | `ADIT_ENABLE_EXPERIMENTAL_PAIRING_API` | `false` | Native pairing lab endpoints |

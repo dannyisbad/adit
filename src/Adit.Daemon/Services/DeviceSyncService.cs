@@ -35,6 +35,7 @@ public sealed class DeviceSyncService : BackgroundService
     private readonly DaemonEventHub eventHub;
     private readonly PhoneLinkEvictionPolicy evictionPolicy;
     private readonly LearnedThreadReranker learnedThreadReranker;
+    private readonly WindowsToastNotifier toastNotifier;
     private volatile string notificationsMode = NotificationMode.Auto;
     private volatile bool notificationsEnabled;
 
@@ -52,7 +53,8 @@ public sealed class DeviceSyncService : BackgroundService
         RuntimeStateService runtimeState,
         DaemonEventHub eventHub,
         PhoneLinkEvictionPolicy evictionPolicy,
-        LearnedThreadReranker learnedThreadReranker)
+        LearnedThreadReranker learnedThreadReranker,
+        WindowsToastNotifier toastNotifier)
     {
         this.logger = logger;
         this.options = options;
@@ -68,6 +70,7 @@ public sealed class DeviceSyncService : BackgroundService
         this.eventHub = eventHub;
         this.evictionPolicy = evictionPolicy;
         this.learnedThreadReranker = learnedThreadReranker;
+        this.toastNotifier = toastNotifier;
 
         mapRealtimeSession.EventReceived += OnMapRealtimeEvent;
         mapRealtimeSession.StateChanged += OnTransportStateChanged;
@@ -702,6 +705,8 @@ public sealed class DeviceSyncService : BackgroundService
                 notification
             });
 
+        toastNotifier.Show(notification);
+
         if (IsMessagesNotification(notification))
         {
             RequestSync("ancs_messages_notification");
@@ -730,6 +735,8 @@ public sealed class DeviceSyncService : BackgroundService
                 target = currentTarget,
                 notificationUid
             });
+
+        toastNotifier.Remove(notificationUid);
     }
 
     private void QueueBackgroundWork(Func<Task> work, string operationName)

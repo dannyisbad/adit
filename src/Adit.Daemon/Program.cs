@@ -38,6 +38,7 @@ builder.Services.AddSingleton<SqliteCacheStore>();
 builder.Services.AddSingleton<DeviceFusionCoordinator>();
 builder.Services.AddSingleton<RuntimeStateService>();
 builder.Services.AddSingleton<DaemonEventHub>();
+builder.Services.AddSingleton<WindowsToastNotifier>();
 builder.Services.AddSingleton<PhoneLinkEvictionPolicy>();
 builder.Services.AddSingleton<LearnedThreadReranker>();
 builder.Services.AddSingleton<DeviceSyncService>();
