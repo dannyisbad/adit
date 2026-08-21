@@ -63,7 +63,7 @@ public sealed class WindowsToastNotifier
 
     // Holds a strong reference to every toast still on screen. Without it the ToastNotification
     // is collectable and its Dismissed event never reaches us.
-    private readonly ConcurrentDictionary<uint, ToastNotification> liveToasts = new();
+    private readonly ConcurrentDictionary<string, ToastNotification> liveToasts = new();
 
     /// <summary>
     /// Raised when the user actively dismisses a toast, so the notification can be cleared on the
@@ -85,7 +85,7 @@ public sealed class WindowsToastNotifier
     /// replayed when the ANCS link comes up are skipped, as are modifications to a
     /// notification already on screen.
     /// </summary>
-    public void Show(NotificationRecord notification)
+    public void Show(NotificationRecord notification, string? sessionId = null)
     {
         if (!IsEnabled || !ShouldToast(notification))
         {
@@ -102,17 +102,30 @@ public sealed class WindowsToastNotifier
             var document = new XmlDocument();
             document.LoadXml(BuildToastXml(notification));
 
+            // A toast Windows will not display never raises Dismissed, so registering before the
+            // Show would leak the entry forever -- guaranteed once notifications are turned off
+            // for Adit in Windows Settings, where Show succeeds silently and displays nothing.
+            if (toastNotifier.Setting != NotificationSetting.Enabled)
+            {
+                logger.LogDebug(
+                    "Windows is not accepting toasts from Adit ({Setting}); skipping notification {NotificationUid}.",
+                    toastNotifier.Setting,
+                    notification.NotificationUid);
+                return;
+            }
+
+            var key = BuildKey(notification.NotificationUid, sessionId);
             var toast = new ToastNotification(document)
             {
-                Tag = BuildTag(notification.NotificationUid),
+                Tag = key,
                 Group = ToastGroup
             };
 
             var uid = notification.NotificationUid;
-            toast.Dismissed += (_, args) => OnToastDismissed(uid, args.Reason);
-            liveToasts[uid] = toast;
+            toast.Dismissed += (_, args) => OnToastDismissed(key, uid, toast, args.Reason);
 
             toastNotifier.Show(toast);
+            liveToasts[key] = toast;
         }
         catch (Exception ex)
         {
@@ -127,18 +140,19 @@ public sealed class WindowsToastNotifier
     /// Withdraws the toast for a notification the iPhone has dismissed, so clearing a
     /// notification on the phone clears it from the Windows notification centre too.
     /// </summary>
-    public void Remove(uint notificationUid)
+    public void Remove(uint notificationUid, string? sessionId = null)
     {
         if (!IsEnabled)
         {
             return;
         }
 
-        liveToasts.TryRemove(notificationUid, out _);
+        var key = BuildKey(notificationUid, sessionId);
+        liveToasts.TryRemove(key, out _);
 
         try
         {
-            ToastNotificationManager.History.Remove(BuildTag(notificationUid), ToastGroup, Aumid);
+            ToastNotificationManager.History.Remove(key, ToastGroup, Aumid);
         }
         catch (Exception ex)
         {
@@ -149,9 +163,16 @@ public sealed class WindowsToastNotifier
         }
     }
 
-    private void OnToastDismissed(uint notificationUid, ToastDismissalReason reason)
+    private void OnToastDismissed(
+        string key,
+        uint notificationUid,
+        ToastNotification toast,
+        ToastDismissalReason reason)
     {
-        liveToasts.TryRemove(notificationUid, out _);
+        // Instance-checked so a late handler for a superseded toast cannot evict the live entry
+        // that replaced it.
+        ((ICollection<KeyValuePair<string, ToastNotification>>)liveToasts)
+            .Remove(new KeyValuePair<string, ToastNotification>(key, toast));
 
         // TimedOut means the toast rolled into the notification centre and the user has not acted
         // on it; ApplicationHidden means we withdrew it ourselves, which is what happens when the
@@ -252,10 +273,32 @@ public sealed class WindowsToastNotifier
         return string.IsNullOrWhiteSpace(lastSegment) ? appIdentifier : lastSegment;
     }
 
-    private static string BuildTag(uint notificationUid)
+    /// <summary>
+    /// Identity for one toast, used as both its tag and its tracking key.
+    /// </summary>
+    /// <remarks>
+    /// iOS recycles ANCS notification uids -- which is why ancs_observations is keyed on
+    /// (device, session, uid). A bare uid here would let a toast from before a phone reboot
+    /// replace an unrelated current one in the notification centre, and let its stale dismissal
+    /// clear the wrong notification on the phone. Tags are capped at 64 characters, so the
+    /// session is truncated.
+    /// </remarks>
+    private static string BuildKey(uint notificationUid, string? sessionId)
     {
-        // Toast tags are capped at 64 characters; a uint always fits.
-        return notificationUid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var uid = notificationUid.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        if (string.IsNullOrWhiteSpace(sessionId))
+        {
+            return uid;
+        }
+
+        var session = sessionId.Length <= 32 ? sessionId : sessionId[..32];
+        return $"{session}:{uid}";
+    }
+
+    /// <summary>Drops all tracked toasts, for when the ANCS link restarts and uids may reset.</summary>
+    public void Forget()
+    {
+        liveToasts.Clear();
     }
 
     private static string? FirstNonBlank(params string?[] candidates)

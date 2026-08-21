@@ -1861,6 +1861,22 @@ public sealed class SqliteCacheStore
         return ParseRuleLevel(scalar as string);
     }
 
+    /// <summary>
+    /// Reads the rule for an app without recording a sighting. Used for the replay burst on
+    /// reconnect, which must still be filtered but must not inflate the app's tally.
+    /// </summary>
+    public async Task<NotificationRuleLevel> GetNotificationRuleAsync(
+        string appIdentifier,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT level FROM notification_apps WHERE app_identifier = $appIdentifier;";
+        command.Parameters.AddWithValue("$appIdentifier", appIdentifier);
+        return ParseRuleLevel(await command.ExecuteScalarAsync(cancellationToken) as string);
+    }
+
     public async Task<IReadOnlyList<NotificationAppRecord>> GetNotificationAppsAsync(
         CancellationToken cancellationToken)
     {

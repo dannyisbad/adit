@@ -16,6 +16,9 @@ public sealed class NotificationHistoryStore
     private readonly ILogger<NotificationHistoryStore> logger;
     private readonly SqliteCacheStore cacheStore;
     private readonly DaemonOptions options;
+    private static readonly TimeSpan PruneInterval = TimeSpan.FromHours(1);
+
+    private readonly object pruneGate = new();
     private DateTimeOffset lastPrunedUtc = DateTimeOffset.MinValue;
 
     public NotificationHistoryStore(
@@ -52,7 +55,7 @@ public sealed class NotificationHistoryStore
                 level,
                 cancellationToken);
 
-            await PruneIfDueAsync(cancellationToken);
+            await PruneAsync(cancellationToken);
         }
         catch (Exception exception)
         {
@@ -72,24 +75,37 @@ public sealed class NotificationHistoryStore
             : Task.FromResult<IReadOnlyList<NotificationHistoryRecord>>([]);
     }
 
+    /// <summary>
+    /// Deliberately ignores <see cref="IsEnabled"/>, unlike every other method here: it is the
+    /// operator's escape hatch, and refusing to clear a disabled log would strand its content.
+    /// </summary>
     public Task<int> ClearAsync(CancellationToken cancellationToken)
     {
         return cacheStore.ClearNotificationHistoryAsync(cancellationToken);
     }
 
     /// <summary>
-    /// Prunes at most once an hour. Pruning on every notification would put a table scan in the
-    /// delivery path for no benefit, since the retention window is measured in days.
+    /// Applies the retention window regardless of whether recording is currently on.
     /// </summary>
-    private async Task PruneIfDueAsync(CancellationToken cancellationToken)
+    /// <remarks>
+    /// Pruning used to happen only on the write path, so turning history off froze retention:
+    /// rows collected while it was enabled stayed on disk forever, past the stated window, with
+    /// no code path left that would ever delete them. For a feature whose whole justification is
+    /// its privacy posture, that is the wrong failure mode -- so this also runs at startup.
+    /// </remarks>
+    public async Task PruneAsync(CancellationToken cancellationToken)
     {
         var now = DateTimeOffset.UtcNow;
-        if (now - lastPrunedUtc < TimeSpan.FromHours(1))
+        lock (pruneGate)
         {
-            return;
+            if (now - lastPrunedUtc < PruneInterval)
+            {
+                return;
+            }
+
+            lastPrunedUtc = now;
         }
 
-        lastPrunedUtc = now;
         var removed = await cacheStore.PruneNotificationHistoryAsync(Retention, cancellationToken);
         if (removed > 0)
         {

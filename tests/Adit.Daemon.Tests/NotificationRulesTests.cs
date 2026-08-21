@@ -194,6 +194,33 @@ public sealed class NotificationRulesTests : IAsyncLifetime
         Assert.Equal("recent", entry.Message);
     }
 
+    [Fact]
+    public async Task GetNotificationRule_ReadsWithoutRecordingASighting()
+    {
+        // The PreExisting replay on every ANCS reconnect has to be filtered by the rule, but must
+        // not count as new traffic -- otherwise a flaky link inflates every app's tally.
+        await store.RegisterNotificationAppAsync("com.apple.MobileSMS", "Messages", CancellationToken.None);
+        await store.SetNotificationRuleAsync("com.apple.MobileSMS", NotificationRuleLevel.Quiet, CancellationToken.None);
+
+        for (var i = 0; i < 5; i++)
+        {
+            Assert.Equal(
+                NotificationRuleLevel.Quiet,
+                await store.GetNotificationRuleAsync("com.apple.MobileSMS", CancellationToken.None));
+        }
+
+        var app = Assert.Single(await store.GetNotificationAppsAsync(CancellationToken.None));
+        Assert.Equal(1, app.NotificationCount);
+    }
+
+    [Fact]
+    public async Task GetNotificationRule_DefaultsToAllowForAnUnknownApp()
+    {
+        Assert.Equal(
+            NotificationRuleLevel.Allow,
+            await store.GetNotificationRuleAsync("com.example.unseen", CancellationToken.None));
+    }
+
     private static NotificationRecord Notification(
         uint uid,
         string? appIdentifier = "com.apple.MobileSMS",
