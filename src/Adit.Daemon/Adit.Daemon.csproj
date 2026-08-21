@@ -18,7 +18,12 @@
 
   <ItemGroup>
     <Content Remove="Assets\**" />
-    <None Include="Resources\**" CopyToOutputDirectory="PreserveNewest" />
+    <!-- EnableDefaultContentItems=false suppresses the Web SDK's default Content items, which is
+         what normally copies appsettings.json to the output. Without this the file never ships,
+         so AllowedHosts and the Microsoft.AspNetCore log level silently never apply. -->
+    <Content Include="appsettings.json" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="appsettings.Development.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Update="Resources\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!-- Copy the built frontend into the daemon output after build. -->

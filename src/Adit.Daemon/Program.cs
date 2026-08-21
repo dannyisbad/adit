@@ -10,6 +10,7 @@ using Adit.Core.Utilities;
 using Adit.Daemon;
 using Adit.Daemon.Services;
 using Microsoft.Extensions.FileProviders;
+using Microsoft.AspNetCore.HostFiltering;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Windows.Devices.Enumeration;
 var eventJsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
@@ -23,6 +24,16 @@ if (builderArgs is null)
 var builder = WebApplication.CreateBuilder(builderArgs);
 
 builder.WebHost.ConfigureKestrel(options => ConfigureLoopbackBinding(options, daemonOptions.ListenUri));
+
+// Enforced in code rather than left to appsettings.json alone. Host filtering is what stops a
+// DNS-rebinding page reaching a loopback-bound daemon: the browser treats the rebound name as
+// same-origin, so the Origin check cannot see it, and every GET endpoint would be readable.
+builder.Services.PostConfigure<HostFilteringOptions>(
+    options => options.AllowedHosts = ["localhost", "127.0.0.1", "[::1]"]);
+
+// Request URLs are logged at Information by default, and /v1/ws and /v1/events accept
+// ?access_token=. Without this the bearer token is printed to stdout on every connection.
+builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
 builder.Services.AddSingleton(daemonOptions);
 builder.Services.AddSingleton<DeviceCatalog>();
 builder.Services.AddSingleton<BluetoothPairingService>();
@@ -304,7 +315,17 @@ app.MapGet(
             {
                 runtime,
                 setup = CapabilitySnapshotBuilder.BuildSetup(runtime, daemonOptions),
-                doctor = CapabilitySnapshotBuilder.BuildDoctor(runtime, daemonOptions)
+                doctor = CapabilitySnapshotBuilder.BuildDoctor(runtime, daemonOptions),
+                // A malformed config file is swallowed at load and the daemon boots on defaults,
+                // so this is the only way to tell "no file" from "file present but not applying".
+                configFile = daemonOptions.ConfigFilePath,
+                notificationDelivery = new
+                {
+                    toasts = daemonOptions.EnableWindowsToasts,
+                    reverseClear = daemonOptions.EnableReverseClear,
+                    history = daemonOptions.EnableNotificationHistory,
+                    historyRetentionDays = daemonOptions.NotificationHistoryRetentionDays
+                }
             });
     });
 
@@ -672,7 +693,7 @@ app.MapGet(
             return Results.NotFound(new { error = "No cached or paired target matched the requested device." });
         }
 
-        var contacts = await cacheStore.SearchContactsAsync(target.Id, query, limit is > 0 ? limit.Value : 20, cancellationToken);
+        var contacts = await cacheStore.SearchContactsAsync(target.Id, query, limit is > 0 ? Math.Min(limit.Value, 500) : 20, cancellationToken);
         return Results.Ok(new { target, count = contacts.Count, contacts });
     });
 
@@ -699,7 +720,7 @@ app.MapGet(
             target.Id,
             activeOnly ?? true,
             appIdentifier,
-            limit is > 0 ? limit.Value : 50,
+            limit is > 0 ? Math.Min(limit.Value, 500) : 50,
             cancellationToken);
         return Results.Ok(new { target, count = notifications.Count, notifications });
     });
@@ -950,7 +971,7 @@ app.MapGet(
             target.Id,
             folder,
             resolvedConversationId,
-            limit is > 0 ? limit.Value : 50,
+            limit is > 0 ? Math.Min(limit.Value, 500) : 50,
             cancellationToken);
         return Results.Ok(new { target, conversationId = resolvedConversationId, count = messages.Count, messages });
     });
@@ -972,7 +993,7 @@ app.MapGet(
             return Results.NotFound(new { error = "No cached target matched the requested device." });
         }
 
-        var conversations = await cacheStore.GetConversationsAsync(target.Id, limit is > 0 ? limit.Value : 50, cancellationToken);
+        var conversations = await cacheStore.GetConversationsAsync(target.Id, limit is > 0 ? Math.Min(limit.Value, 500) : 50, cancellationToken);
         return Results.Ok(new { target, count = conversations.Count, conversations });
     });
 
@@ -1424,6 +1445,8 @@ static async Task<BluetoothEndpointRecord?> ResolveClassicTargetAsync(
 {
     if (!string.IsNullOrWhiteSpace(deviceId) || !string.IsNullOrWhiteSpace(nameContains))
     {
+        // Caller-supplied filter: no sole-device fallback. Resolving a named device to a
+        // different one would, on /v1/messages/send, send the message from the wrong phone.
         return await deviceCatalog.SelectClassicTargetAsync(deviceId, nameContains);
     }
 
@@ -1433,7 +1456,10 @@ static async Task<BluetoothEndpointRecord?> ResolveClassicTargetAsync(
         return runtimeTarget;
     }
 
-    return await deviceCatalog.SelectClassicTargetAsync(null, daemonOptions.DefaultNameContains);
+    return await deviceCatalog.SelectClassicTargetAsync(
+        null,
+        daemonOptions.DefaultNameContains,
+        allowSoleDeviceFallback: true);
 }
 
 static async Task<(ResolvedMessagePlan? Plan, string? Error, int StatusCode)> ResolveMessagePlanAsync(
