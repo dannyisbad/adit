@@ -131,9 +131,13 @@ toasts from an unpackaged process. After that, Adit appears under
 or change how it behaves.
 
 Clearing works in both directions: dismissing on the phone withdraws the toast,
-and dismissing the toast clears the notification on the phone. A toast that
-merely times out into the notification centre is left alone, since that is not a
-decision to dismiss. Set `ADIT_ENABLE_REVERSE_CLEAR=false` for one-way only.
+and dismissing the toast clears the notification on the phone.
+
+Note that this only applies while the toast is still on screen. Once it rolls
+into the notification centre Windows reports it as timed out and stops tracking
+it, so clearing it from there later does not reach the phone. A toast that times
+out is deliberately left alone in any case, since ignoring a notification is not
+a decision to dismiss it. Set `ADIT_ENABLE_REVERSE_CLEAR=false` for one-way only.
 
 Set `ADIT_ENABLE_WINDOWS_TOASTS=false` to keep notifications API-only.
 
@@ -267,7 +271,7 @@ Contacts:
 
 Notifications (beta):
 `GET /v1/notifications` · `POST /v1/notifications/{uid}/actions/{action}` · `/v1/notifications/enable` · `/v1/notifications/disable`
-`GET /v1/notifications/apps` · `PUT /v1/notifications/apps/{appIdentifier}/rule` · `GET|DELETE /v1/notifications/history`
+`GET /v1/notifications/apps` · `PUT /v1/notifications/apps/{appIdentifier}/rule` · `GET|DELETE /v1/notifications/history` · `POST /v1/notifications/{uid}/dismiss`
 
 Real-time:
 `GET /v1/ws` (WebSocket) · `/v1/events/recent`
@@ -291,6 +295,8 @@ All SDKs wrap the local daemon API. None speak Bluetooth directly.
 | `ADIT_CONFIG_PATH` | `%LOCALAPPDATA%\Adit\adit.json` | JSON settings file, read underneath these variables |
 | `ADIT_URL` | `http://127.0.0.1:5037` | Daemon bind address (localhost only) |
 | `ADIT_AUTH_TOKEN` | unset | Optional bearer token for SDKs, CLI tools, MCP, and other non-browser API clients |
+| `ADIT_DEFAULT_NAME_CONTAINS` | `iPhone` | Name filter used to pick the paired phone |
+| `ADIT_ENABLE_ANCS_BY_DEFAULT` | `false` | Start ANCS notification streaming automatically |
 | `ADIT_AUTO_EVICT_PHONE_LINK` | `true` (post-bootstrap) | Evict Phone Link to claim MAP/PBAP |
 | `ADIT_ENABLE_WINDOWS_TOASTS` | `true` | Mirror ANCS notifications into the Windows notification centre |
 | `ADIT_ENABLE_REVERSE_CLEAR` | `true` | Dismissing a toast also clears the notification on the phone |

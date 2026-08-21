@@ -80,7 +80,9 @@ Write-Host "Task name  : $TaskName"
 
 # -WindowStyle Hidden gives PowerShell a hidden console; invoking the daemon with the call
 # operator runs it inside that console rather than allocating a visible one of its own.
-$launcher = '& "{0}" serve' -f $exePath
+# Single-quoted with apostrophes doubled, so a '$' or backtick in the path is not expanded at
+# task-run time -- both are legal in Windows paths and would otherwise mangle the target.
+$launcher = "& '{0}' serve" -f $exePath.Replace("'", "''")
 $action = New-ScheduledTaskAction `
     -Execute (Get-Command powershell.exe).Source `
     -Argument ('-NoProfile -NonInteractive -WindowStyle Hidden -Command "{0}"' -f $launcher.Replace('"', '\"')) `

@@ -163,7 +163,9 @@ internal static class ShellLinkAumid
 
         void SaveCompleted([MarshalAs(UnmanagedType.LPWStr)] string pszFileName);
 
-        void GetCurFile([MarshalAs(UnmanagedType.LPWStr)] System.Text.StringBuilder ppszFileName);
+        // GetCurFile is deliberately omitted. Its real signature takes an out-pointer the callee
+        // allocates, not a caller buffer, so the obvious StringBuilder declaration corrupts memory
+        // if anyone ever calls it. Nothing here needs it, and the vtable slot is last.
     }
 
     [StructLayout(LayoutKind.Sequential, Pack = 4)]
