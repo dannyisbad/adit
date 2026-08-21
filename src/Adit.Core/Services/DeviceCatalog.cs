@@ -70,25 +70,15 @@ public sealed class DeviceCatalog
     public async Task<BluetoothEndpointRecord?> SelectClassicTargetAsync(string? deviceId, string? nameContains)
     {
         var endpoints = await ListPairedBluetoothEndpointsAsync();
-        var classicEndpoints = endpoints
-            .Where(endpoint => string.Equals(endpoint.Transport, "classic", StringComparison.OrdinalIgnoreCase))
-            .ToArray();
 
-        if (!string.IsNullOrWhiteSpace(deviceId))
-        {
-            return classicEndpoints.FirstOrDefault(
-                endpoint => string.Equals(endpoint.Id, deviceId, StringComparison.OrdinalIgnoreCase));
-        }
+        // Needed only for the container-correlation fallback, so skip it when an explicit
+        // device id already decides the answer. ANCS resolution enumerates the same paired LE
+        // set on every sync anyway, so the extra call costs little on the paths that keep it.
+        var leDevices = string.IsNullOrWhiteSpace(deviceId)
+            ? await ListPairedBluetoothLeDevicesAsync()
+            : [];
 
-        var candidates = classicEndpoints
-            .Where(
-                endpoint => string.IsNullOrWhiteSpace(nameContains)
-                    || endpoint.Name.Contains(nameContains, StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(endpoint => ScoreEndpoint(endpoint, nameContains))
-            .ThenBy(endpoint => endpoint.Name, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-
-        return candidates.FirstOrDefault();
+        return ClassicTargetSelector.Select(endpoints, leDevices, deviceId, nameContains);
     }
 
     public async Task<BluetoothLeDeviceRecord?> SelectLeTargetAsync(
