@@ -425,32 +425,66 @@ app.MapGet(
         }
 
         using var socket = await context.WebSockets.AcceptWebSocketAsync();
-        await WriteWebSocketAsync(
-            socket,
-            new DaemonEventRecord(
-                0,
-                DateTimeOffset.UtcNow,
-                "hello",
-                new
-                {
-                    runtime = runtimeStateService.GetSnapshot()
-                }),
-            cancellationToken);
 
-        await using var subscription = eventHub.Subscribe(cancellationToken);
-        await foreach (var item in subscription.Reader.ReadAllAsync(cancellationToken))
+        // The send loop below only wakes when an event is published, so on its own it never
+        // observes a client close frame: a closed tab would hold its connection and its hub
+        // subscription until the next event happened to come along. Drain the receive side
+        // concurrently so a disconnect cancels the loop immediately.
+        using var connectionClosed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var receiveLoop = DrainWebSocketAsync(socket, connectionClosed);
+
+        try
         {
-            if (socket.State != WebSocketState.Open)
-            {
-                break;
-            }
+            await WriteWebSocketAsync(
+                socket,
+                new DaemonEventRecord(
+                    0,
+                    DateTimeOffset.UtcNow,
+                    "hello",
+                    new
+                    {
+                        runtime = runtimeStateService.GetSnapshot()
+                    }),
+                connectionClosed.Token);
 
-            await WriteWebSocketAsync(socket, item, cancellationToken);
+            await using var subscription = eventHub.Subscribe(connectionClosed.Token);
+            await foreach (var item in subscription.Reader.ReadAllAsync(connectionClosed.Token))
+            {
+                if (socket.State != WebSocketState.Open)
+                {
+                    break;
+                }
+
+                await WriteWebSocketAsync(socket, item, connectionClosed.Token);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Client disconnected or the host is shutting down.
+        }
+        catch (WebSocketException)
+        {
+            // Peer vanished mid-write.
+        }
+        finally
+        {
+            await connectionClosed.CancelAsync();
+            await receiveLoop;
         }
 
         if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
         {
-            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", cancellationToken);
+            try
+            {
+                using var closeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", closeTimeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (WebSocketException)
+            {
+            }
         }
     });
 
@@ -1481,6 +1515,40 @@ async Task WriteWebSocketAsync(
 {
     var payload = JsonSerializer.SerializeToUtf8Bytes(item, eventJsonOptions);
     await socket.SendAsync(payload, WebSocketMessageType.Text, true, cancellationToken);
+}
+
+// Clients are not expected to send anything, but the receive side still has to be pumped for
+// the socket to notice a close frame. Signals `connectionClosed` once the peer goes away.
+static async Task DrainWebSocketAsync(WebSocket socket, CancellationTokenSource connectionClosed)
+{
+    var buffer = new byte[512];
+    try
+    {
+        while (socket.State == WebSocketState.Open)
+        {
+            var result = await socket.ReceiveAsync(buffer, connectionClosed.Token);
+            if (result.MessageType == WebSocketMessageType.Close)
+            {
+                break;
+            }
+        }
+    }
+    catch (OperationCanceledException)
+    {
+    }
+    catch (WebSocketException)
+    {
+    }
+    finally
+    {
+        try
+        {
+            await connectionClosed.CancelAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
 }
 
 public partial class Program
