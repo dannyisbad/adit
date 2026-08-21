@@ -284,6 +284,14 @@ public sealed class WindowsToastNotifier
         using (var key = Registry.CurrentUser.CreateSubKey($@"SOFTWARE\Classes\AppUserModelId\{Aumid}"))
         {
             key?.SetValue("DisplayName", DisplayName, RegistryValueKind.String);
+
+            // Without an icon Windows falls back to a generic placeholder on every toast and in
+            // the notification settings list.
+            var iconPath = Path.Combine(AppContext.BaseDirectory, "Resources", "toast-icon.png");
+            if (File.Exists(iconPath))
+            {
+                key?.SetValue("IconUri", iconPath, RegistryValueKind.String);
+            }
         }
 
         var shortcutPath = Path.Combine(

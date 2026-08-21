@@ -18,6 +18,7 @@
 
   <ItemGroup>
     <Content Remove="Assets\**" />
+    <None Include="Resources\**" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!-- Copy the built frontend into the daemon output after build. -->
