@@ -130,6 +130,53 @@ or change how it behaves.
 
 Set `ADIT_ENABLE_WINDOWS_TOASTS=false` to keep notifications API-only.
 
+### Muting apps
+
+Notification traffic can be filtered per app, in three degrees:
+
+| Level | Stored and streamed | Toast |
+|---|---|---|
+| `allow` (default) | yes | yes |
+| `quiet` | yes | no |
+| `block` | no | no |
+
+ANCS never enumerates installed apps -- it only reveals a bundle identifier when
+that app sends something. So the app list is learned, and an app has to notify
+once before you can mute it. Same constraint Phone Link has.
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:5037/v1/notifications/apps
+
+Invoke-RestMethod -Method Put `
+  http://127.0.0.1:5037/v1/notifications/apps/com.burbn.instagram/rule `
+  -ContentType application/json -Body '{"level":"quiet"}'
+```
+
+Muting an app does not stop messages syncing: `block` suppresses the
+notification, but MAP still fetches the messages themselves, so muting Messages
+notifications does not delay the messages.
+
+### Notification history
+
+Off by default, because it durably records message content.
+
+```powershell
+$env:ADIT_ENABLE_NOTIFICATION_HISTORY = "true"
+```
+
+History is append-only and records suppressed notifications too, so you can see
+what a mute filtered out. It is a separate log from the live notification cache:
+iOS recycles ANCS notification IDs, so the cache overwrites its own rows and
+cannot serve as history.
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:5037/v1/notifications/history
+Invoke-RestMethod -Method Delete http://127.0.0.1:5037/v1/notifications/history
+```
+
+Entries older than `ADIT_NOTIFICATION_HISTORY_RETENTION_DAYS` (default 30) are
+pruned automatically.
+
 ## Security Model
 
 - The daemon binds to loopback only by default. Remote exposure still requires an explicit external proxy or tunnel.
@@ -167,6 +214,7 @@ Contacts:
 
 Notifications (beta):
 `GET /v1/notifications` · `POST /v1/notifications/{uid}/actions/{action}` · `/v1/notifications/enable` · `/v1/notifications/disable`
+`GET /v1/notifications/apps` · `PUT /v1/notifications/apps/{appIdentifier}/rule` · `GET|DELETE /v1/notifications/history`
 
 Real-time:
 `GET /v1/ws` (WebSocket) · `/v1/events/recent`
@@ -191,6 +239,8 @@ All SDKs wrap the local daemon API. None speak Bluetooth directly.
 | `ADIT_AUTH_TOKEN` | unset | Optional bearer token for SDKs, CLI tools, MCP, and other non-browser API clients |
 | `ADIT_AUTO_EVICT_PHONE_LINK` | `true` (post-bootstrap) | Evict Phone Link to claim MAP/PBAP |
 | `ADIT_ENABLE_WINDOWS_TOASTS` | `true` | Mirror ANCS notifications into the Windows notification centre |
+| `ADIT_ENABLE_NOTIFICATION_HISTORY` | `false` | Durably log every notification, including muted ones |
+| `ADIT_NOTIFICATION_HISTORY_RETENTION_DAYS` | `30` | How long notification history is kept |
 | `ADIT_ENCRYPT_DB_AT_REST` | `true` | Windows EFS encryption for SQLite cache |
 | `ADIT_ENABLE_LEARNED_THREAD_CHOOSER` | `false` | Experimental ML thread routing. Weights are stored with [Git LFS](https://git-lfs.com) — run `git lfs pull` after cloning. |
 | `ADIT_ENABLE_EXPERIMENTAL_PAIRING_API` | `false` | Native pairing lab endpoints |

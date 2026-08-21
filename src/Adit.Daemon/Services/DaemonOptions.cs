@@ -36,6 +36,10 @@ public sealed class DaemonOptions
 
     public bool EnableWindowsToasts { get; init; } = true;
 
+    public bool EnableNotificationHistory { get; init; } = false;
+
+    public int NotificationHistoryRetentionDays { get; init; } = 30;
+
     public bool EnableExperimentalPairingApi { get; init; } = false;
 
     public string? AuthToken { get; init; }
@@ -95,6 +99,8 @@ public sealed class DaemonOptions
             AutoEvictPhoneLink = ParseBool("ADIT_AUTO_EVICT_PHONE_LINK", true),
             EnableAncsByDefault = ParseBool("ADIT_ENABLE_ANCS_BY_DEFAULT", false),
             EnableWindowsToasts = ParseBool("ADIT_ENABLE_WINDOWS_TOASTS", true),
+            EnableNotificationHistory = ParseBool("ADIT_ENABLE_NOTIFICATION_HISTORY", false),
+            NotificationHistoryRetentionDays = ParseInt("ADIT_NOTIFICATION_HISTORY_RETENTION_DAYS", 30),
             EnableExperimentalPairingApi = ParseBool("ADIT_ENABLE_EXPERIMENTAL_PAIRING_API", false),
             AuthToken = NormalizeOptionalValue(Environment.GetEnvironmentVariable("ADIT_AUTH_TOKEN")),
             EventBufferSize = ParseInt("ADIT_EVENT_BUFFER_SIZE", 200),

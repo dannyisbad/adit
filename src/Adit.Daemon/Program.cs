@@ -39,6 +39,7 @@ builder.Services.AddSingleton<DeviceFusionCoordinator>();
 builder.Services.AddSingleton<RuntimeStateService>();
 builder.Services.AddSingleton<DaemonEventHub>();
 builder.Services.AddSingleton<WindowsToastNotifier>();
+builder.Services.AddSingleton<NotificationHistoryStore>();
 builder.Services.AddSingleton<PhoneLinkEvictionPolicy>();
 builder.Services.AddSingleton<LearnedThreadReranker>();
 builder.Services.AddSingleton<DeviceSyncService>();
@@ -102,6 +103,10 @@ var publicEndpoints = new List<string>
     "GET /v1/contacts",
     "GET /v1/contacts/search",
     "GET /v1/notifications",
+    "GET /v1/notifications/apps",
+    "PUT /v1/notifications/apps/{appIdentifier}/rule",
+    "GET /v1/notifications/history",
+    "DELETE /v1/notifications/history",
     "POST /v1/notifications/{notificationUid}/actions/{action}",
     "GET /v1/messages/folders",
     "GET /v1/messages",
@@ -695,6 +700,95 @@ app.MapGet(
             limit is > 0 ? limit.Value : 50,
             cancellationToken);
         return Results.Ok(new { target, count = notifications.Count, notifications });
+    });
+
+app.MapGet(
+    "/v1/notifications/apps",
+    async (SqliteCacheStore cacheStore, CancellationToken cancellationToken) =>
+    {
+        var apps = await cacheStore.GetNotificationAppsAsync(cancellationToken);
+        return Results.Ok(new { count = apps.Count, apps });
+    });
+
+app.MapPut(
+    "/v1/notifications/apps/{appIdentifier}/rule",
+    async Task<IResult> (
+        string appIdentifier,
+        NotificationRuleRequest request,
+        SqliteCacheStore cacheStore,
+        DaemonEventHub eventHub,
+        CancellationToken cancellationToken) =>
+    {
+        if (!TryParseRuleLevel(request.Level, out var level))
+        {
+            return Results.BadRequest(new { error = "level must be one of: allow, quiet, block." });
+        }
+
+        if (!await cacheStore.SetNotificationRuleAsync(appIdentifier, level, cancellationToken))
+        {
+            // ANCS only reveals a bundle identifier once that app has notified, so an unknown
+            // identifier is far more likely to be a typo than a real app to pre-configure.
+            return Results.NotFound(
+                new
+                {
+                    error = "Unknown app identifier. An app must send at least one notification "
+                        + "before a rule can be set for it.",
+                    apps = "/v1/notifications/apps"
+                });
+        }
+
+        eventHub.Publish(
+            "notifications.rule_changed",
+            new
+            {
+                appIdentifier,
+                level = level.ToString().ToLowerInvariant()
+            });
+
+        return Results.Ok(new { appIdentifier, level = level.ToString().ToLowerInvariant() });
+    });
+
+app.MapGet(
+    "/v1/notifications/history",
+    async Task<IResult> (
+        string? appIdentifier,
+        int? limit,
+        NotificationHistoryStore historyStore,
+        CancellationToken cancellationToken) =>
+    {
+        if (!historyStore.IsEnabled)
+        {
+            return Results.Ok(
+                new
+                {
+                    enabled = false,
+                    count = 0,
+                    history = Array.Empty<object>(),
+                    hint = "Set ADIT_ENABLE_NOTIFICATION_HISTORY=true to record notification history."
+                });
+        }
+
+        var history = await historyStore.GetAsync(
+            appIdentifier,
+            limit is > 0 ? Math.Min(limit.Value, 500) : 100,
+            cancellationToken);
+
+        return Results.Ok(
+            new
+            {
+                enabled = true,
+                retentionDays = (int)historyStore.Retention.TotalDays,
+                count = history.Count,
+                history
+            });
+    });
+
+app.MapDelete(
+    "/v1/notifications/history",
+    async (NotificationHistoryStore historyStore, CancellationToken cancellationToken) =>
+    {
+        var removed = await historyStore.ClearAsync(cancellationToken);
+        return Results.Ok(new { removed });
     });
 
 app.MapPost(
@@ -1507,6 +1601,25 @@ async Task WriteSseAsync(
     await context.Response.WriteAsync($"event: {item.Type}\n", cancellationToken);
     await context.Response.WriteAsync($"data: {payload}\n\n", cancellationToken);
     await context.Response.Body.FlushAsync(cancellationToken);
+}
+
+bool TryParseRuleLevel(string? value, out NotificationRuleLevel level)
+{
+    switch (value?.Trim().ToLowerInvariant())
+    {
+        case "allow":
+            level = NotificationRuleLevel.Allow;
+            return true;
+        case "quiet":
+            level = NotificationRuleLevel.Quiet;
+            return true;
+        case "block":
+            level = NotificationRuleLevel.Block;
+            return true;
+        default:
+            level = NotificationRuleLevel.Allow;
+            return false;
+    }
 }
 
 async Task WriteWebSocketAsync(

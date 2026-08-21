@@ -63,3 +63,50 @@ public sealed record StoredNotificationRecord(
     DateTimeOffset UpdatedAtUtc,
     DateTimeOffset? RemovedAtUtc,
     NotificationRecord Notification);
+
+/// <summary>
+/// How much of a given iOS app's notification traffic Adit lets through.
+/// </summary>
+public enum NotificationRuleLevel
+{
+    /// <summary>Stored, streamed to API clients, and raised as a Windows toast.</summary>
+    Allow = 0,
+
+    /// <summary>Stored and streamed, but never toasted.</summary>
+    Quiet = 1,
+
+    /// <summary>Dropped on arrival: not stored, not streamed, not toasted.</summary>
+    Block = 2
+}
+
+/// <summary>
+/// An iOS app Adit has seen at least one notification from.
+/// </summary>
+/// <remarks>
+/// ANCS never enumerates installed apps; it only reveals a bundle identifier when that app
+/// sends something. The registry is therefore learned rather than configured, and an app has
+/// to notify once before a rule can be set against it.
+/// </remarks>
+public sealed record NotificationAppRecord(
+    string AppIdentifier,
+    string DisplayName,
+    NotificationRuleLevel Level,
+    DateTimeOffset FirstSeenUtc,
+    DateTimeOffset LastSeenUtc,
+    long NotificationCount);
+
+/// <summary>
+/// One durably recorded notification, including ones a rule suppressed.
+/// </summary>
+public sealed record NotificationHistoryRecord(
+    long Id,
+    string DeviceId,
+    uint NotificationUid,
+    DateTimeOffset ReceivedAtUtc,
+    string? AppIdentifier,
+    string? AppDisplayName,
+    string Category,
+    NotificationRuleLevel Level,
+    string? Title,
+    string? Subtitle,
+    string? Message);

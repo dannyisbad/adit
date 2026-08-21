@@ -36,6 +36,7 @@ public sealed class DeviceSyncService : BackgroundService
     private readonly PhoneLinkEvictionPolicy evictionPolicy;
     private readonly LearnedThreadReranker learnedThreadReranker;
     private readonly WindowsToastNotifier toastNotifier;
+    private readonly NotificationHistoryStore historyStore;
     private volatile string notificationsMode = NotificationMode.Auto;
     private volatile bool notificationsEnabled;
 
@@ -54,7 +55,8 @@ public sealed class DeviceSyncService : BackgroundService
         DaemonEventHub eventHub,
         PhoneLinkEvictionPolicy evictionPolicy,
         LearnedThreadReranker learnedThreadReranker,
-        WindowsToastNotifier toastNotifier)
+        WindowsToastNotifier toastNotifier,
+        NotificationHistoryStore historyStore)
     {
         this.logger = logger;
         this.options = options;
@@ -71,6 +73,7 @@ public sealed class DeviceSyncService : BackgroundService
         this.evictionPolicy = evictionPolicy;
         this.learnedThreadReranker = learnedThreadReranker;
         this.toastNotifier = toastNotifier;
+        this.historyStore = historyStore;
 
         mapRealtimeSession.EventReceived += OnMapRealtimeEvent;
         mapRealtimeSession.StateChanged += OnTransportStateChanged;
@@ -687,26 +690,47 @@ public sealed class DeviceSyncService : BackgroundService
         NotificationRecord notification,
         CancellationToken cancellationToken)
     {
+        // Registering the app is what makes its bundle identifier known at all, so it happens
+        // before any rule is applied -- otherwise a blocked app could never be un-blocked.
+        var level = await cacheStore.RegisterNotificationAppAsync(
+            notification.AppIdentifier ?? "unknown",
+            WindowsToastNotifier.FriendlyAppName(notification.AppIdentifier),
+            cancellationToken);
+
+        // The raw observation log is deliberately kept even for blocked apps: it is the
+        // protocol-level record used for diagnostics, not user-facing notification content.
         await cacheStore.AppendAncsObservationAsync(
             currentTarget.Id,
             ancsSession.CurrentSessionId,
             notification,
             cancellationToken);
-        await cacheStore.UpsertNotificationAsync(currentTarget.Id, notification, cancellationToken);
-        var notificationCount = await cacheStore.CountActiveNotificationsAsync(currentTarget.Id, cancellationToken);
-        var snapshot = runtimeState.UpdateNotificationCount(notificationCount);
-        eventHub.Publish("runtime.updated", snapshot);
 
-        eventHub.Publish(
-            "notification.received",
-            new
-            {
-                target = currentTarget,
-                notification
-            });
+        await historyStore.RecordAsync(currentTarget.Id, notification, level, cancellationToken);
 
-        toastNotifier.Show(notification);
+        if (level != NotificationRuleLevel.Block)
+        {
+            await cacheStore.UpsertNotificationAsync(currentTarget.Id, notification, cancellationToken);
+            var notificationCount = await cacheStore.CountActiveNotificationsAsync(currentTarget.Id, cancellationToken);
+            var snapshot = runtimeState.UpdateNotificationCount(notificationCount);
+            eventHub.Publish("runtime.updated", snapshot);
 
+            eventHub.Publish(
+                "notification.received",
+                new
+                {
+                    target = currentTarget,
+                    notification
+                });
+        }
+
+        if (level == NotificationRuleLevel.Allow)
+        {
+            toastNotifier.Show(notification);
+        }
+
+        // Messaging sync is a separate pipeline from notification delivery. Muting Messages
+        // notifications should not also make the messages themselves arrive a sync interval
+        // late, so this stays outside the rule check.
         if (IsMessagesNotification(notification))
         {
             RequestSync("ancs_messages_notification");
