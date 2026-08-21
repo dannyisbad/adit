@@ -198,7 +198,9 @@ public sealed class DaemonApiTests : IClassFixture<DaemonApiTestFactory>
         var client = factory.Server.CreateWebSocketClient();
         client.ConfigureRequest = request => request.Headers.Origin = "http://evil.example";
 
-        var exception = await Assert.ThrowsAsync<WebSocketException>(
+        // TestHost surfaces a failed upgrade as WebSocketException on some versions and
+        // InvalidOperationException on others, so assert on the rejection status instead.
+        var exception = await Assert.ThrowsAnyAsync<Exception>(
             () => client.ConnectAsync(new Uri("ws://localhost/v1/ws"), CancellationToken.None));
 
         Assert.Contains("403", exception.Message);

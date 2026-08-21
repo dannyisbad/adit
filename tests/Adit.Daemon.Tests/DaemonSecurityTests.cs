@@ -141,7 +141,9 @@ public sealed class DaemonSecurityTests
         var client = factory.Server.CreateWebSocketClient();
         client.ConfigureRequest = request => request.Headers.Origin = "http://localhost";
 
-        var exception = await Assert.ThrowsAsync<WebSocketException>(
+        // TestHost surfaces a failed upgrade as WebSocketException on some versions and
+        // InvalidOperationException on others, so assert on the rejection status instead.
+        var exception = await Assert.ThrowsAnyAsync<Exception>(
             () => client.ConnectAsync(new Uri("ws://localhost/v1/ws"), CancellationToken.None));
 
         Assert.Contains("401", exception.Message);
