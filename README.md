@@ -20,8 +20,10 @@ building the transport layer, and everything in between), see the
 - SMS/iMessage send and receive via MAP, with live MNS push events
 - Contact sync via PBAP, with normalized phone number resolution
 - iOS notification streaming and action execution via ANCS (beta)
-- Native Windows toasts for incoming iPhone notifications, cleared from the
-  Windows notification centre when you dismiss them on the phone
+- Native Windows toasts for incoming iPhone notifications, cleared in either
+  direction when dismissed on the phone or on the PC
+- Per-app notification muting, and an opt-in notification history
+- Optional autostart at logon, configured from a JSON file
 - Stable local conversation and message IDs (`th_...` / `msg_...`)
 - SQLite cache with background sync, fusion coordinator, raw observation persistence
 - REST API with endpoints for messaging, contacts, notifications, sync, health, diagnostics
@@ -128,6 +130,11 @@ toasts from an unpackaged process. After that, Adit appears under
 **Settings > System > Notifications** like any other app, where you can mute it
 or change how it behaves.
 
+Clearing works in both directions: dismissing on the phone withdraws the toast,
+and dismissing the toast clears the notification on the phone. A toast that
+merely times out into the notification centre is left alone, since that is not a
+decision to dismiss. Set `ADIT_ENABLE_REVERSE_CLEAR=false` for one-way only.
+
 Set `ADIT_ENABLE_WINDOWS_TOASTS=false` to keep notifications API-only.
 
 ### Muting apps
@@ -176,6 +183,52 @@ Invoke-RestMethod -Method Delete http://127.0.0.1:5037/v1/notifications/history
 
 Entries older than `ADIT_NOTIFICATION_HISTORY_RETENTION_DAYS` (default 30) are
 pruned automatically.
+
+## Configuration file
+
+Environment variables live and die with the shell that set them, and a scheduled
+task inherits none of them. For anything you want to persist, use:
+
+```
+%LOCALAPPDATA%\Adit\adit.json
+```
+
+```json
+{
+  // comments and trailing commas are accepted
+  "defaultNameContains": "iPhone",
+  "enableAncsByDefault": true,
+  "enableNotificationHistory": false,
+}
+```
+
+Environment variables still win over the file, so you can always override a
+deployed config from a shell. Key names are matched loosely --
+`ADIT_ENABLE_ANCS_BY_DEFAULT`, `enableAncsByDefault` and
+`enable_ancs_by_default` all refer to the same setting. `/v1/doctor` reports
+which file was loaded.
+
+## Run at logon
+
+The daemon only helps while it is running. To start it automatically:
+
+```powershell
+.\scripts\install-autostart.ps1
+Start-ScheduledTask -TaskName 'Adit Daemon'
+```
+
+```powershell
+.\scripts\uninstall-autostart.ps1
+```
+
+The task runs in your interactive session rather than as a service. That is a
+requirement: a task set to run "whether the user is logged on or not" executes in
+session 0, which has no desktop, so toasts would never appear. It launches
+through a hidden PowerShell host so no console window shows, restarts on
+failure, and keeps running on battery and while idle.
+
+Because the task inherits no environment variables, configure it through the
+JSON file above.
 
 ## Security Model
 
@@ -235,10 +288,12 @@ All SDKs wrap the local daemon API. None speak Bluetooth directly.
 
 | Variable | Default | Purpose |
 |---|---|---|
+| `ADIT_CONFIG_PATH` | `%LOCALAPPDATA%\Adit\adit.json` | JSON settings file, read underneath these variables |
 | `ADIT_URL` | `http://127.0.0.1:5037` | Daemon bind address (localhost only) |
 | `ADIT_AUTH_TOKEN` | unset | Optional bearer token for SDKs, CLI tools, MCP, and other non-browser API clients |
 | `ADIT_AUTO_EVICT_PHONE_LINK` | `true` (post-bootstrap) | Evict Phone Link to claim MAP/PBAP |
 | `ADIT_ENABLE_WINDOWS_TOASTS` | `true` | Mirror ANCS notifications into the Windows notification centre |
+| `ADIT_ENABLE_REVERSE_CLEAR` | `true` | Dismissing a toast also clears the notification on the phone |
 | `ADIT_ENABLE_NOTIFICATION_HISTORY` | `false` | Durably log every notification, including muted ones |
 | `ADIT_NOTIFICATION_HISTORY_RETENTION_DAYS` | `30` | How long notification history is kept |
 | `ADIT_ENCRYPT_DB_AT_REST` | `true` | Windows EFS encryption for SQLite cache |
