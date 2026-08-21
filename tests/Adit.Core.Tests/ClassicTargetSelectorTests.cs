@@ -18,7 +18,7 @@ public sealed class ClassicTargetSelectorTests
             Classic("iPhone", PhoneContainer)
         };
 
-        var selected = ClassicTargetSelector.Select(endpoints, [], deviceId: null, nameContains: "iPhone");
+        var selected = ClassicTargetSelector.Select(endpoints, [], deviceId: null, nameContains: "iPhone", allowSoleDeviceFallback: true);
 
         Assert.Equal("iPhone", selected?.Name);
     }
@@ -40,7 +40,7 @@ public sealed class ClassicTargetSelectorTests
             Le("iPhone", PhoneContainer)
         };
 
-        var selected = ClassicTargetSelector.Select(endpoints, leDevices, deviceId: null, nameContains: "iPhone");
+        var selected = ClassicTargetSelector.Select(endpoints, leDevices, deviceId: null, nameContains: "iPhone", allowSoleDeviceFallback: true);
 
         Assert.Equal("Vendor Codename", selected?.Name);
         Assert.Equal(PhoneContainer, selected?.ContainerId);
@@ -52,7 +52,7 @@ public sealed class ClassicTargetSelectorTests
         var endpoints = new[] { Classic("Vendor Codename", PhoneContainer) };
         var leDevices = new[] { Le("Bluetooth Mouse", MouseContainer) };
 
-        var selected = ClassicTargetSelector.Select(endpoints, leDevices, deviceId: null, nameContains: "iPhone");
+        var selected = ClassicTargetSelector.Select(endpoints, leDevices, deviceId: null, nameContains: "iPhone", allowSoleDeviceFallback: true);
 
         // No LE device matches the filter, so correlation must not fire; the sole-phone fallback
         // is what legitimately resolves this, and it agrees.
@@ -68,7 +68,7 @@ public sealed class ClassicTargetSelectorTests
             Classic("Some Codename", PhoneContainer)
         };
 
-        var selected = ClassicTargetSelector.Select(endpoints, [], deviceId: null, nameContains: "iPhone");
+        var selected = ClassicTargetSelector.Select(endpoints, [], deviceId: null, nameContains: "iPhone", allowSoleDeviceFallback: true);
 
         Assert.Equal("Some Codename", selected?.Name);
     }
@@ -84,7 +84,7 @@ public sealed class ClassicTargetSelectorTests
             Classic("Codename B", "11111111-2222-3333-4444-555555555555")
         };
 
-        var selected = ClassicTargetSelector.Select(endpoints, [], deviceId: null, nameContains: "iPhone");
+        var selected = ClassicTargetSelector.Select(endpoints, [], deviceId: null, nameContains: "iPhone", allowSoleDeviceFallback: true);
 
         Assert.Null(selected);
     }
@@ -99,7 +99,7 @@ public sealed class ClassicTargetSelectorTests
         };
         var leDevices = new[] { Le("iPhone", "11111111-2222-3333-4444-555555555555") };
 
-        var selected = ClassicTargetSelector.Select(endpoints, leDevices, deviceId: null, nameContains: "iPhone");
+        var selected = ClassicTargetSelector.Select(endpoints, leDevices, deviceId: null, nameContains: "iPhone", allowSoleDeviceFallback: true);
 
         Assert.Equal("Codename B", selected?.Name);
     }
@@ -114,7 +114,7 @@ public sealed class ClassicTargetSelectorTests
                 "le", "le-1", "iPhone", true, null, null, true, true, PhoneContainer, "Communication.Phone")
         };
 
-        var selected = ClassicTargetSelector.Select(endpoints, [], deviceId: null, nameContains: "iPhone");
+        var selected = ClassicTargetSelector.Select(endpoints, [], deviceId: null, nameContains: "iPhone", allowSoleDeviceFallback: true);
 
         Assert.Null(selected);
     }
@@ -128,7 +128,7 @@ public sealed class ClassicTargetSelectorTests
             Classic("Other Phone", "11111111-2222-3333-4444-555555555555", id: "classic-2")
         };
 
-        var selected = ClassicTargetSelector.Select(endpoints, [], deviceId: "classic-2", nameContains: "iPhone");
+        var selected = ClassicTargetSelector.Select(endpoints, [], deviceId: "classic-2", nameContains: "iPhone", allowSoleDeviceFallback: true);
 
         Assert.Equal("Other Phone", selected?.Name);
     }
@@ -138,7 +138,7 @@ public sealed class ClassicTargetSelectorTests
     {
         var endpoints = new[] { Classic("Vendor Codename", PhoneContainer, id: "classic-1") };
 
-        var selected = ClassicTargetSelector.Select(endpoints, [], deviceId: "missing", nameContains: null);
+        var selected = ClassicTargetSelector.Select(endpoints, [], deviceId: "missing", nameContains: null, allowSoleDeviceFallback: true);
 
         Assert.Null(selected);
     }
@@ -153,7 +153,7 @@ public sealed class ClassicTargetSelectorTests
         };
         var leDevices = new[] { Le("iPhone", PhoneContainer) };
 
-        var selected = ClassicTargetSelector.Select(endpoints, leDevices, deviceId: null, nameContains: "iPhone");
+        var selected = ClassicTargetSelector.Select(endpoints, leDevices, deviceId: null, nameContains: "iPhone", allowSoleDeviceFallback: true);
 
         Assert.Equal("Codename Live", selected?.Name);
     }
@@ -161,7 +161,63 @@ public sealed class ClassicTargetSelectorTests
     [Fact]
     public void Select_ReturnsNullWhenNothingIsPaired()
     {
-        Assert.Null(ClassicTargetSelector.Select([], [], deviceId: null, nameContains: "iPhone"));
+        Assert.Null(ClassicTargetSelector.Select([], [], deviceId: null, nameContains: "iPhone", allowSoleDeviceFallback: true));
+    }
+
+    [Fact]
+    public void Select_DoesNotOverrideAnExplicitFilterWithTheSolePhone()
+    {
+        // A caller-supplied nameContains is a disambiguator. Nine endpoints forward one straight
+        // through, including POST /v1/messages/send -- resolving it to a different phone would
+        // send the message from the wrong device.
+        var endpoints = new[] { Classic("Galaxy S24", PhoneContainer) };
+
+        var selected = ClassicTargetSelector.Select(
+            endpoints, [], deviceId: null, nameContains: "Pixel", allowSoleDeviceFallback: false);
+
+        Assert.Null(selected);
+    }
+
+    [Fact]
+    public void Select_RefusesToGuessBetweenTwoCorrelatedPhones()
+    {
+        // Two phones whose LE names both contain the filter. The tiebreak would otherwise be
+        // alphabetical order of a vendor codename the user has never seen.
+        const string SecondContainer = "00000000-0000-0000-0000-0000000000d4";
+        var endpoints = new[]
+        {
+            Classic("Codename A", PhoneContainer),
+            Classic("Codename B", SecondContainer)
+        };
+        var leDevices = new[] { Le("My iPhone", PhoneContainer), Le("Work iPhone", SecondContainer) };
+
+        var selected = ClassicTargetSelector.Select(
+            endpoints, leDevices, deviceId: null, nameContains: "iPhone", allowSoleDeviceFallback: false);
+
+        Assert.Null(selected);
+    }
+
+    [Fact]
+    public void Select_CorrelatesThroughThePairedConnectedLeDevice()
+    {
+        // A stale, unpaired LE advertisement must not outrank a live paired one as a
+        // correlation source.
+        const string StaleContainer = "00000000-0000-0000-0000-0000000000e5";
+        var endpoints = new[]
+        {
+            Classic("Codename Stale", StaleContainer, isConnected: true),
+            Classic("Codename Live", PhoneContainer, isConnected: true)
+        };
+        var leDevices = new[]
+        {
+            new BluetoothLeDeviceRecord("le-old", "Old iPhone", false, null, false, false, StaleContainer),
+            Le("iPhone", PhoneContainer)
+        };
+
+        var selected = ClassicTargetSelector.Select(
+            endpoints, leDevices, deviceId: null, nameContains: "iPhone", allowSoleDeviceFallback: false);
+
+        Assert.Equal("Codename Live", selected?.Name);
     }
 
     private static BluetoothEndpointRecord Classic(

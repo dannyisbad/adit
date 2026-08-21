@@ -67,18 +67,27 @@ public sealed class DeviceCatalog
             .ToArray();
     }
 
-    public async Task<BluetoothEndpointRecord?> SelectClassicTargetAsync(string? deviceId, string? nameContains)
+    /// <param name="allowSoleDeviceFallback">
+    /// See <see cref="ClassicTargetSelector.Select"/>. Only the daemon's own default-target
+    /// resolution should enable this; a caller-supplied name filter must never resolve to a
+    /// different device than the one it names.
+    /// </param>
+    public async Task<BluetoothEndpointRecord?> SelectClassicTargetAsync(
+        string? deviceId,
+        string? nameContains,
+        bool allowSoleDeviceFallback = false)
     {
         var endpoints = await ListPairedBluetoothEndpointsAsync();
 
-        // Needed only for the container-correlation fallback, so skip it when an explicit
-        // device id already decides the answer. ANCS resolution enumerates the same paired LE
-        // set on every sync anyway, so the extra call costs little on the paths that keep it.
+        // Only the container-correlation fallback needs the LE list, so skip the extra WinRT
+        // enumeration when an explicit device id decides the answer, or when the name filter
+        // already matched a classic endpoint outright.
         var leDevices = string.IsNullOrWhiteSpace(deviceId)
-            ? await ListPairedBluetoothLeDevicesAsync()
-            : [];
+            && ClassicTargetSelector.Select(endpoints, [], deviceId, nameContains, allowSoleDeviceFallback: false) is null
+                ? await ListPairedBluetoothLeDevicesAsync()
+                : [];
 
-        return ClassicTargetSelector.Select(endpoints, leDevices, deviceId, nameContains);
+        return ClassicTargetSelector.Select(endpoints, leDevices, deviceId, nameContains, allowSoleDeviceFallback);
     }
 
     public async Task<BluetoothLeDeviceRecord?> SelectLeTargetAsync(

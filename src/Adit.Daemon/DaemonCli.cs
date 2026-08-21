@@ -174,11 +174,11 @@ internal static class DaemonCli
         var catalog = new DeviceCatalog();
         var classicEndpoints = await catalog.ListPairedBluetoothEndpointsAsync();
         var leDevices = await catalog.ListPairedBluetoothLeDevicesAsync();
-        var defaultClassicTarget = await catalog.SelectClassicTargetAsync(null, options.DefaultNameContains);
+        var defaultClassicTarget = await catalog.SelectClassicTargetAsync(null, options.DefaultNameContains, allowSoleDeviceFallback: true);
         var defaultLeTarget = await catalog.SelectLeTargetAsync(
             null,
             defaultClassicTarget?.ContainerId,
-            options.DefaultNameContains);
+            string.IsNullOrWhiteSpace(defaultClassicTarget?.ContainerId) ? options.DefaultNameContains : null);
 
         PrintJson(
             new
@@ -201,11 +201,11 @@ internal static class DaemonCli
         var processCatalog = new PhoneLinkProcessCatalog();
         var classicEndpoints = await catalog.ListPairedBluetoothEndpointsAsync();
         var leDevices = await catalog.ListPairedBluetoothLeDevicesAsync();
-        var defaultClassicTarget = await catalog.SelectClassicTargetAsync(null, options.DefaultNameContains);
+        var defaultClassicTarget = await catalog.SelectClassicTargetAsync(null, options.DefaultNameContains, allowSoleDeviceFallback: true);
         var defaultLeTarget = await catalog.SelectLeTargetAsync(
             null,
             defaultClassicTarget?.ContainerId,
-            options.DefaultNameContains);
+            string.IsNullOrWhiteSpace(defaultClassicTarget?.ContainerId) ? options.DefaultNameContains : null);
 
         var runtime = new RuntimeStateService().GetSnapshot();
         var nextSteps = new List<string>();
@@ -236,6 +236,14 @@ internal static class DaemonCli
                 listenUrl = options.ListenUrl,
                 packageIdentity = PackageIdentitySnapshot.Capture(),
                 setup = CapabilitySnapshotBuilder.BuildSetup(runtime, options),
+                configFile = options.ConfigFilePath,
+                notificationDelivery = new
+                {
+                    toasts = options.EnableWindowsToasts,
+                    reverseClear = options.EnableReverseClear,
+                    history = options.EnableNotificationHistory,
+                    historyRetentionDays = options.NotificationHistoryRetentionDays
+                },
                 options = new
                 {
                     options.DefaultNameContains,

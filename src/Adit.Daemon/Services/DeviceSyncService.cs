@@ -141,7 +141,7 @@ public sealed class DeviceSyncService : BackgroundService
         }
 
         var target = runtimeState.GetSnapshot().Target
-            ?? await deviceCatalog.SelectClassicTargetAsync(null, options.DefaultNameContains);
+            ?? await deviceCatalog.SelectClassicTargetAsync(null, options.DefaultNameContains, allowSoleDeviceFallback: true);
         if (target is null)
         {
             var noDeviceSnapshot = runtimeState.SetNotificationsMode(notificationsMode, notificationsEnabled);
@@ -230,6 +230,10 @@ public sealed class DeviceSyncService : BackgroundService
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await cacheStore.InitializeAsync(stoppingToken);
+        // Runs whether or not history is currently enabled: retention has to be honoured for
+        // rows collected before it was turned off.
+        await historyStore.PruneAsync(stoppingToken);
+
         notificationsMode = await cacheStore.GetNotificationsModeAsync(stoppingToken);
         notificationsEnabled = notificationsMode != NotificationMode.Off;
         var initializedSnapshot = runtimeState.SetNotificationsMode(notificationsMode, notificationsEnabled);
@@ -276,7 +280,7 @@ public sealed class DeviceSyncService : BackgroundService
             runtimeState.MarkSyncStarting(reason, autoEvictPhoneLink: false);
             eventHub.Publish("sync.started", new { reason, autoEvictPhoneLink = false });
 
-            var target = await deviceCatalog.SelectClassicTargetAsync(null, options.DefaultNameContains);
+            var target = await deviceCatalog.SelectClassicTargetAsync(null, options.DefaultNameContains, allowSoleDeviceFallback: true);
             if (target is null)
             {
                 await StopRealtimeSessionsAsync();
@@ -706,10 +710,11 @@ public sealed class DeviceSyncService : BackgroundService
         QueueBackgroundWork(
             async () =>
             {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
                 var cleared = await ancsSession.PerformActionAsync(
                     notificationUid,
                     NotificationAction.Negative,
-                    CancellationToken.None);
+                    timeout.Token);
 
                 logger.LogDebug(
                     "Reverse clear for notification {NotificationUid} {Outcome}.",
@@ -724,12 +729,23 @@ public sealed class DeviceSyncService : BackgroundService
         NotificationRecord notification,
         CancellationToken cancellationToken)
     {
+        // A fresh ANCS link replays everything already sitting on the phone. Those are not new
+        // events: counting them would inflate every app's tally on each reconnect, and recording
+        // them would re-append the same notification to history every time the link flaps.
+        var isReplay = notification.EventFlags.HasFlag(NotificationEventFlags.PreExisting);
+
+        var appIdentifier = string.IsNullOrWhiteSpace(notification.AppIdentifier)
+            ? "unknown"
+            : notification.AppIdentifier;
+
         // Registering the app is what makes its bundle identifier known at all, so it happens
         // before any rule is applied -- otherwise a blocked app could never be un-blocked.
-        var level = await cacheStore.RegisterNotificationAppAsync(
-            notification.AppIdentifier ?? "unknown",
-            WindowsToastNotifier.FriendlyAppName(notification.AppIdentifier),
-            cancellationToken);
+        var level = isReplay
+            ? await cacheStore.GetNotificationRuleAsync(appIdentifier, cancellationToken)
+            : await cacheStore.RegisterNotificationAppAsync(
+                appIdentifier,
+                WindowsToastNotifier.FriendlyAppName(notification.AppIdentifier),
+                cancellationToken);
 
         // The raw observation log is deliberately kept even for blocked apps: it is the
         // protocol-level record used for diagnostics, not user-facing notification content.
@@ -739,7 +755,10 @@ public sealed class DeviceSyncService : BackgroundService
             notification,
             cancellationToken);
 
-        await historyStore.RecordAsync(currentTarget.Id, notification, level, cancellationToken);
+        if (!isReplay)
+        {
+            await historyStore.RecordAsync(currentTarget.Id, notification, level, cancellationToken);
+        }
 
         if (level != NotificationRuleLevel.Block)
         {
@@ -759,7 +778,7 @@ public sealed class DeviceSyncService : BackgroundService
 
         if (level == NotificationRuleLevel.Allow)
         {
-            toastNotifier.Show(notification);
+            toastNotifier.Show(notification, ancsSession.CurrentSessionId);
         }
 
         // Messaging sync is a separate pipeline from notification delivery. Muting Messages
@@ -794,7 +813,7 @@ public sealed class DeviceSyncService : BackgroundService
                 notificationUid
             });
 
-        toastNotifier.Remove(notificationUid);
+        toastNotifier.Remove(notificationUid, ancsSession.CurrentSessionId);
     }
 
     private void QueueBackgroundWork(Func<Task> work, string operationName)
@@ -931,7 +950,17 @@ public sealed class DeviceSyncService : BackgroundService
         CancellationToken cancellationToken,
         bool recovery = false)
     {
-        var leTarget = await deviceCatalog.SelectLeTargetAsync(null, target.ContainerId, target.Name);
+        // The classic endpoint's name is not a usable LE filter. Link to Windows registers it
+        // under a vendor codename while the LE endpoint is named after the phone, and
+        // SelectLeTargetAsync ANDs container with name -- so passing it here can never match on
+        // exactly the topology container correlation exists to support. The container id is
+        // already an exact key for one physical device; when it is missing, fall back to the
+        // daemon's configured phone-name filter rather than the codename.
+        var leNameFilter = string.IsNullOrWhiteSpace(target.ContainerId)
+            ? options.DefaultNameContains
+            : null;
+
+        var leTarget = await deviceCatalog.SelectLeTargetAsync(null, target.ContainerId, leNameFilter);
         if (leTarget is not null && IsAuthoritativeTrustedLeTarget(leTarget))
         {
             await cacheStore.UpsertTrustedLeDeviceAsync(target, leTarget, cancellationToken);
@@ -942,7 +971,7 @@ public sealed class DeviceSyncService : BackgroundService
         BluetoothLeDeviceRecord? trustedFallback = null;
         if (trustedLe is { } trusted)
         {
-            leTarget = await deviceCatalog.SelectLeTargetAsync(trusted.DeviceId, target.ContainerId, target.Name);
+            leTarget = await deviceCatalog.SelectLeTargetAsync(trusted.DeviceId, target.ContainerId, leNameFilter);
             if (leTarget is not null)
             {
                 if (IsAuthoritativeTrustedLeTarget(leTarget))
@@ -983,7 +1012,7 @@ public sealed class DeviceSyncService : BackgroundService
 
         leTarget = await deviceCatalog.WaitForPairedLeTargetAsync(
             target.ContainerId,
-            target.Name,
+            leNameFilter,
             cancellationToken);
         if (leTarget is not null)
         {
@@ -1000,7 +1029,7 @@ public sealed class DeviceSyncService : BackgroundService
 
         leTarget = await deviceCatalog.WaitForConnectedLeTargetAsync(
             target.ContainerId,
-            target.Name,
+            leNameFilter,
             cancellationToken);
         if (leTarget is not null)
         {

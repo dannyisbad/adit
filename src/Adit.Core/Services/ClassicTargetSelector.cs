@@ -25,11 +25,18 @@ public static class ClassicTargetSelector
     private const string ClassicTransport = "classic";
     private const string PhoneCategory = "Communication.Phone";
 
+    /// <param name="allowSoleDeviceFallback">
+    /// Whether to fall back to the only paired phone when nothing else matches. Pass false when
+    /// <paramref name="nameContains"/> came from a caller rather than the daemon's own default:
+    /// somebody who names a device is disambiguating, and answering with a different device is
+    /// worse than answering with nothing.
+    /// </param>
     public static BluetoothEndpointRecord? Select(
         IReadOnlyList<BluetoothEndpointRecord> endpoints,
         IReadOnlyList<BluetoothLeDeviceRecord> leDevices,
         string? deviceId,
-        string? nameContains)
+        string? nameContains,
+        bool allowSoleDeviceFallback)
     {
         var classicEndpoints = endpoints
             .Where(endpoint => string.Equals(endpoint.Transport, ClassicTransport, StringComparison.OrdinalIgnoreCase))
@@ -41,9 +48,14 @@ public static class ClassicTargetSelector
                 endpoint => string.Equals(endpoint.Id, deviceId, StringComparison.OrdinalIgnoreCase));
         }
 
-        return SelectByName(classicEndpoints, nameContains)
-            ?? SelectByLeContainer(classicEndpoints, leDevices, nameContains)
-            ?? SelectSolePairedPhone(classicEndpoints);
+        var matched = SelectByName(classicEndpoints, nameContains)
+            ?? SelectByLeContainer(classicEndpoints, leDevices, nameContains);
+        if (matched is not null)
+        {
+            return matched;
+        }
+
+        return allowSoleDeviceFallback ? SelectSolePairedPhone(classicEndpoints) : null;
     }
 
     private static BluetoothEndpointRecord? SelectByName(
@@ -74,30 +86,54 @@ public static class ClassicTargetSelector
             return null;
         }
 
-        var containerIds = leDevices
+        // Rank each candidate container by how much the LE side is worth trusting: a paired,
+        // connected record is a better correlation source than a stale advertisement that merely
+        // happens to share a name.
+        var containers = leDevices
             .Where(
                 device => !string.IsNullOrWhiteSpace(device.ContainerId)
                     && device.Name.Contains(nameContains, StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(device => device.IsPaired)
-            .ThenByDescending(device => device.IsConnected == true)
-            .Select(device => device.ContainerId!)
-            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .GroupBy(device => device.ContainerId!, StringComparer.OrdinalIgnoreCase)
+            .Select(group => new { ContainerId = group.Key, Trust = group.Max(ScoreLeTrust) })
+            // Only containers that actually have a classic endpoint can win, so one without an
+            // endpoint must not create a phantom tie below.
+            .Where(
+                candidate => classicEndpoints.Any(
+                    endpoint => string.Equals(
+                        endpoint.ContainerId,
+                        candidate.ContainerId,
+                        StringComparison.OrdinalIgnoreCase)))
+            .OrderByDescending(candidate => candidate.Trust)
             .ToArray();
 
-        if (containerIds.Length == 0)
+        if (containers.Length == 0)
         {
             return null;
         }
 
+        // Two equally trustworthy phones both answer the filter. Guessing would silently sync the
+        // wrong one, and the tiebreak would be a vendor codename the user has never seen -- so
+        // refuse and let them disambiguate, the same posture as SelectSolePairedPhone. A stale or
+        // unpaired record loses on trust instead of forcing this refusal.
+        if (containers.Length > 1 && containers[0].Trust == containers[1].Trust)
+        {
+            return null;
+        }
+
+        var winner = containers[0].ContainerId;
         return classicEndpoints
-            .Where(
-                endpoint => !string.IsNullOrWhiteSpace(endpoint.ContainerId)
-                    && containerIds.Contains(endpoint.ContainerId!, StringComparer.OrdinalIgnoreCase))
-            // Rank without the name filter: the whole point is that the classic endpoint's name
-            // does not match, so scoring it against the filter would flatten every candidate.
+            .Where(endpoint => string.Equals(endpoint.ContainerId, winner, StringComparison.OrdinalIgnoreCase))
+            // Scoring against nameContains would be meaningless here: the premise is that the
+            // classic endpoint's name does not match the filter.
             .OrderByDescending(endpoint => ScoreEndpoint(endpoint, nameContains: null))
             .ThenBy(endpoint => endpoint.Name, StringComparer.OrdinalIgnoreCase)
             .FirstOrDefault();
+    }
+
+    /// <summary>How much a given LE record is worth trusting as a correlation source.</summary>
+    private static int ScoreLeTrust(BluetoothLeDeviceRecord device)
+    {
+        return (device.IsPaired ? 2 : 0) + (device.IsConnected == true ? 1 : 0);
     }
 
     /// <summary>
