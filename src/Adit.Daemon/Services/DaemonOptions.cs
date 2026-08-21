@@ -36,6 +36,8 @@ public sealed class DaemonOptions
 
     public bool EnableWindowsToasts { get; init; } = true;
 
+    public bool EnableReverseClear { get; init; } = true;
+
     public bool EnableNotificationHistory { get; init; } = false;
 
     public int NotificationHistoryRetentionDays { get; init; } = 30;
@@ -99,6 +101,7 @@ public sealed class DaemonOptions
             AutoEvictPhoneLink = ParseBool("ADIT_AUTO_EVICT_PHONE_LINK", true),
             EnableAncsByDefault = ParseBool("ADIT_ENABLE_ANCS_BY_DEFAULT", false),
             EnableWindowsToasts = ParseBool("ADIT_ENABLE_WINDOWS_TOASTS", true),
+            EnableReverseClear = ParseBool("ADIT_ENABLE_REVERSE_CLEAR", true),
             EnableNotificationHistory = ParseBool("ADIT_ENABLE_NOTIFICATION_HISTORY", false),
             NotificationHistoryRetentionDays = ParseInt("ADIT_NOTIFICATION_HISTORY_RETENTION_DAYS", 30),
             EnableExperimentalPairingApi = ParseBool("ADIT_ENABLE_EXPERIMENTAL_PAIRING_API", false),

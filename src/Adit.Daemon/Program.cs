@@ -107,6 +107,7 @@ var publicEndpoints = new List<string>
     "PUT /v1/notifications/apps/{appIdentifier}/rule",
     "GET /v1/notifications/history",
     "DELETE /v1/notifications/history",
+    "POST /v1/notifications/{notificationUid}/dismiss",
     "POST /v1/notifications/{notificationUid}/actions/{action}",
     "GET /v1/messages/folders",
     "GET /v1/messages",
@@ -789,6 +790,30 @@ app.MapDelete(
     {
         var removed = await historyStore.ClearAsync(cancellationToken);
         return Results.Ok(new { removed });
+    });
+
+app.MapPost(
+    "/v1/notifications/{notificationUid:long}/dismiss",
+    async Task<IResult> (
+        long notificationUid,
+        AncsSession ancsSession,
+        CancellationToken cancellationToken) =>
+    {
+        if (notificationUid <= 0 || notificationUid > uint.MaxValue)
+        {
+            return Results.BadRequest(new { error = "notificationUid must be a positive 32-bit integer." });
+        }
+
+        // ANCS has no distinct "clear" verb: the negative action is what iOS's own
+        // swipe-to-dismiss performs, so it is what clearing maps onto.
+        var cleared = await ancsSession.PerformActionAsync(
+            (uint)notificationUid,
+            NotificationAction.Negative,
+            cancellationToken);
+
+        return cleared
+            ? Results.Ok(new { notificationUid, dismissed = true })
+            : Results.StatusCode(StatusCodes.Status409Conflict);
     });
 
 app.MapPost(

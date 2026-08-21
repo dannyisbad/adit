@@ -80,6 +80,7 @@ public sealed class DeviceSyncService : BackgroundService
         ancsSession.NotificationReceived += OnNotificationReceived;
         ancsSession.NotificationRemoved += OnNotificationRemoved;
         ancsSession.StateChanged += OnTransportStateChanged;
+        toastNotifier.DismissedByUser += OnToastDismissedByUser;
     }
 
     public void RequestSync(string reason = "manual")
@@ -104,6 +105,7 @@ public sealed class DeviceSyncService : BackgroundService
         ancsSession.NotificationReceived -= OnNotificationReceived;
         ancsSession.NotificationRemoved -= OnNotificationRemoved;
         ancsSession.StateChanged -= OnTransportStateChanged;
+        toastNotifier.DismissedByUser -= OnToastDismissedByUser;
         syncLock.Dispose();
         base.Dispose();
     }
@@ -683,6 +685,38 @@ public sealed class DeviceSyncService : BackgroundService
                 conversationCount = synthesis.Conversations.Count
             });
         eventHub.Publish("runtime.updated", snapshot);
+    }
+
+    /// <summary>
+    /// Mirrors a toast the user dismissed on the PC back to the phone, so a notification cleared
+    /// in one place is cleared in both.
+    /// </summary>
+    /// <remarks>
+    /// ANCS models "clear" as the negative action, which is what iOS's own swipe-to-dismiss
+    /// performs. Apps that expose no negative action simply reject it, so a failure here is
+    /// ordinary rather than exceptional.
+    /// </remarks>
+    private void OnToastDismissedByUser(uint notificationUid)
+    {
+        if (!options.EnableReverseClear || !notificationsEnabled)
+        {
+            return;
+        }
+
+        QueueBackgroundWork(
+            async () =>
+            {
+                var cleared = await ancsSession.PerformActionAsync(
+                    notificationUid,
+                    NotificationAction.Negative,
+                    CancellationToken.None);
+
+                logger.LogDebug(
+                    "Reverse clear for notification {NotificationUid} {Outcome}.",
+                    notificationUid,
+                    cleared ? "accepted" : "rejected by the phone");
+            },
+            "ancs_reverse_clear");
     }
 
     private async Task HandleNotificationReceivedAsync(

@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Runtime.Versioning;
 using System.Security;
 using System.Text;
@@ -60,6 +61,16 @@ public sealed class WindowsToastNotifier
     private readonly DaemonOptions options;
     private readonly Lazy<ToastNotifier?> notifier;
 
+    // Holds a strong reference to every toast still on screen. Without it the ToastNotification
+    // is collectable and its Dismissed event never reaches us.
+    private readonly ConcurrentDictionary<uint, ToastNotification> liveToasts = new();
+
+    /// <summary>
+    /// Raised when the user actively dismisses a toast, so the notification can be cleared on the
+    /// phone as well. Not raised when a toast merely times out into the notification centre.
+    /// </summary>
+    public event Action<uint>? DismissedByUser;
+
     public WindowsToastNotifier(ILogger<WindowsToastNotifier> logger, DaemonOptions options)
     {
         this.logger = logger;
@@ -97,6 +108,10 @@ public sealed class WindowsToastNotifier
                 Group = ToastGroup
             };
 
+            var uid = notification.NotificationUid;
+            toast.Dismissed += (_, args) => OnToastDismissed(uid, args.Reason);
+            liveToasts[uid] = toast;
+
             toastNotifier.Show(toast);
         }
         catch (Exception ex)
@@ -119,6 +134,8 @@ public sealed class WindowsToastNotifier
             return;
         }
 
+        liveToasts.TryRemove(notificationUid, out _);
+
         try
         {
             ToastNotificationManager.History.Remove(BuildTag(notificationUid), ToastGroup, Aumid);
@@ -129,6 +146,29 @@ public sealed class WindowsToastNotifier
                 ex,
                 "Failed to withdraw Windows toast for notification {NotificationUid}.",
                 notificationUid);
+        }
+    }
+
+    private void OnToastDismissed(uint notificationUid, ToastDismissalReason reason)
+    {
+        liveToasts.TryRemove(notificationUid, out _);
+
+        // TimedOut means the toast rolled into the notification centre and the user has not acted
+        // on it; ApplicationHidden means we withdrew it ourselves, which is what happens when the
+        // phone clears it first. Neither is a decision to dismiss, so only UserCanceled travels
+        // back to the phone.
+        if (reason != ToastDismissalReason.UserCanceled)
+        {
+            return;
+        }
+
+        try
+        {
+            DismissedByUser?.Invoke(notificationUid);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Reverse-clear handler failed for notification {NotificationUid}.", notificationUid);
         }
     }
 
