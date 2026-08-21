@@ -18,6 +18,12 @@ public sealed class AncsSession : IAsyncDisposable
     private readonly SemaphoreSlim lifecycleLock = new(1, 1);
     private readonly SemaphoreSlim refreshLock = new(1, 1);
     private readonly SemaphoreSlim notificationAttributesLock = new(1, 1);
+
+    // The ANCS Control Point is a single characteristic shared by attribute requests and action
+    // commands. Concurrent writes to one GATT characteristic are not reliably delivered, and
+    // "Clear all" in the Windows notification centre fires a dismissal per toast at once, so every
+    // writer serializes through here.
+    private readonly SemaphoreSlim controlPointLock = new(1, 1);
     private readonly ILogger<AncsSession> logger;
     private readonly AppleBleAddressResolver bleAddressResolver;
 
@@ -146,12 +152,21 @@ public sealed class AncsSession : IAsyncDisposable
         }
 
         var request = AncsProtocol.BuildPerformNotificationActionCommand(notificationUid, action);
-        currentControlPoint.ProtectionLevel = GattProtectionLevel.EncryptionAndAuthenticationRequired;
-        var status = await currentControlPoint.WriteValueAsync(
-            CryptographicBuffer.CreateFromByteArray(request),
-            GattWriteOption.WriteWithResponse).AsTask(cancellationToken);
 
-        return status == GattCommunicationStatus.Success;
+        await controlPointLock.WaitAsync(cancellationToken);
+        try
+        {
+            currentControlPoint.ProtectionLevel = GattProtectionLevel.EncryptionAndAuthenticationRequired;
+            var status = await currentControlPoint.WriteValueAsync(
+                CryptographicBuffer.CreateFromByteArray(request),
+                GattWriteOption.WriteWithResponse).AsTask(cancellationToken);
+
+            return status == GattCommunicationStatus.Success;
+        }
+        finally
+        {
+            controlPointLock.Release();
+        }
     }
 
     public async ValueTask DisposeAsync()
@@ -166,6 +181,7 @@ public sealed class AncsSession : IAsyncDisposable
         lifecycleLock.Dispose();
         refreshLock.Dispose();
         notificationAttributesLock.Dispose();
+        controlPointLock.Dispose();
     }
 
     private async Task StopCoreAsync()
@@ -749,10 +765,23 @@ public sealed class AncsSession : IAsyncDisposable
                 notification.NotificationUid,
                 pending.RequestedAttributes);
 
-            currentControlPoint.ProtectionLevel = GattProtectionLevel.EncryptionAndAuthenticationRequired;
-            var status = await currentControlPoint.WriteValueAsync(
-                CryptographicBuffer.CreateFromByteArray(request),
-                GattWriteOption.WriteWithResponse);
+            // Shares controlPointLock with PerformActionAsync: notificationAttributesLock only
+            // serializes attribute requests against each other, not against action commands
+            // targeting the same characteristic.
+            GattCommunicationStatus status;
+            await controlPointLock.WaitAsync();
+            try
+            {
+                currentControlPoint.ProtectionLevel = GattProtectionLevel.EncryptionAndAuthenticationRequired;
+                status = await currentControlPoint.WriteValueAsync(
+                    CryptographicBuffer.CreateFromByteArray(request),
+                    GattWriteOption.WriteWithResponse);
+            }
+            finally
+            {
+                controlPointLock.Release();
+            }
+
             if (status != GattCommunicationStatus.Success)
             {
                 PublishState(DeviceSessionPhase.Faulted, "ancs_attribute_write_failed", status.ToString());

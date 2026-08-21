@@ -67,28 +67,27 @@ public sealed class DeviceCatalog
             .ToArray();
     }
 
-    public async Task<BluetoothEndpointRecord?> SelectClassicTargetAsync(string? deviceId, string? nameContains)
+    /// <param name="allowSoleDeviceFallback">
+    /// See <see cref="ClassicTargetSelector.Select"/>. Only the daemon's own default-target
+    /// resolution should enable this; a caller-supplied name filter must never resolve to a
+    /// different device than the one it names.
+    /// </param>
+    public async Task<BluetoothEndpointRecord?> SelectClassicTargetAsync(
+        string? deviceId,
+        string? nameContains,
+        bool allowSoleDeviceFallback = false)
     {
         var endpoints = await ListPairedBluetoothEndpointsAsync();
-        var classicEndpoints = endpoints
-            .Where(endpoint => string.Equals(endpoint.Transport, "classic", StringComparison.OrdinalIgnoreCase))
-            .ToArray();
 
-        if (!string.IsNullOrWhiteSpace(deviceId))
-        {
-            return classicEndpoints.FirstOrDefault(
-                endpoint => string.Equals(endpoint.Id, deviceId, StringComparison.OrdinalIgnoreCase));
-        }
+        // Only the container-correlation fallback needs the LE list, so skip the extra WinRT
+        // enumeration when an explicit device id decides the answer, or when the name filter
+        // already matched a classic endpoint outright.
+        var leDevices = string.IsNullOrWhiteSpace(deviceId)
+            && ClassicTargetSelector.Select(endpoints, [], deviceId, nameContains, allowSoleDeviceFallback: false) is null
+                ? await ListPairedBluetoothLeDevicesAsync()
+                : [];
 
-        var candidates = classicEndpoints
-            .Where(
-                endpoint => string.IsNullOrWhiteSpace(nameContains)
-                    || endpoint.Name.Contains(nameContains, StringComparison.OrdinalIgnoreCase))
-            .OrderByDescending(endpoint => ScoreEndpoint(endpoint, nameContains))
-            .ThenBy(endpoint => endpoint.Name, StringComparer.OrdinalIgnoreCase)
-            .ToArray();
-
-        return candidates.FirstOrDefault();
+        return ClassicTargetSelector.Select(endpoints, leDevices, deviceId, nameContains, allowSoleDeviceFallback);
     }
 
     public async Task<BluetoothLeDeviceRecord?> SelectLeTargetAsync(

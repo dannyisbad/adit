@@ -36,3 +36,5 @@ public sealed record UnpairDeviceRequest(
     string? NameContains,
     string? Transport,
     bool AutoSyncAfterUnpair = true);
+
+public sealed record NotificationRuleRequest(string? Level);

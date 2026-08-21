@@ -10,11 +10,20 @@ public sealed class DaemonApiTestFactory : WebApplicationFactory<Program>
 {
     private const string DeviceId = "classic-1";
     private readonly string? originalDisableBackgroundSync = Environment.GetEnvironmentVariable("ADIT_DISABLE_BACKGROUND_SYNC");
+    private readonly string? originalConfigPath = Environment.GetEnvironmentVariable("ADIT_CONFIG_PATH");
     private string? tempRoot;
 
     public DaemonApiTestFactory()
     {
         Environment.SetEnvironmentVariable("ADIT_DISABLE_BACKGROUND_SYNC", "true");
+
+        // DaemonOptions.FromEnvironment now falls back to %LOCALAPPDATA%\Aditdit.json. Program.cs
+        // captures that instance in its middleware closures, which the DI overrides below cannot
+        // reach -- so a developer with a real authToken configured would see every request here
+        // return 401 while CI stayed green. Point the daemon at a file that does not exist.
+        Environment.SetEnvironmentVariable(
+            "ADIT_CONFIG_PATH",
+            Path.Combine(Path.GetTempPath(), $"adit-tests-absent-{Guid.NewGuid():N}.json"));
     }
 
     protected override void ConfigureWebHost(Microsoft.AspNetCore.Hosting.IWebHostBuilder builder)
@@ -90,6 +99,7 @@ public sealed class DaemonApiTestFactory : WebApplicationFactory<Program>
     protected override void Dispose(bool disposing)
     {
         Environment.SetEnvironmentVariable("ADIT_DISABLE_BACKGROUND_SYNC", originalDisableBackgroundSync);
+        Environment.SetEnvironmentVariable("ADIT_CONFIG_PATH", originalConfigPath);
 
         if (tempRoot is not null)
         {

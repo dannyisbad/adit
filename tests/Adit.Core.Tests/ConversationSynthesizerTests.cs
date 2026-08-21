@@ -1,3 +1,4 @@
+using System.Globalization;
 using Adit.Core.Models;
 using Adit.Core.Services;
 
@@ -6,6 +7,19 @@ namespace Adit.Core.Tests;
 public sealed class ConversationSynthesizerTests
 {
     private readonly ConversationSynthesizer synthesizer = new();
+
+    // MAP timestamps carry no UTC offset, so ConversationSynthesizer parses them with
+    // DateTimeStyles.AssumeLocal. Notification instants that must correlate with a MAP
+    // message have to be derived the same way; hardcoding a UTC literal only lines the
+    // two up in the timezone the fixture was authored in.
+    private static DateTimeOffset MapLocalInstant(string mapTimestamp, int plusSeconds = 0) =>
+        DateTimeOffset.ParseExact(
+            mapTimestamp,
+            "yyyyMMdd'T'HHmmss",
+            CultureInfo.InvariantCulture,
+            DateTimeStyles.AssumeLocal)
+            .ToUniversalTime()
+            .AddSeconds(plusSeconds);
 
     [Fact]
     public void Synthesize_CreatesOneToOneConversation_AndResolvesContactName()
@@ -443,7 +457,7 @@ public sealed class ConversationSynthesizerTests
             new(
                 "device-1",
                 true,
-                DateTimeOffset.Parse("2026-03-07T19:15:01Z"),
+                MapLocalInstant("20260307T111500", 1),
                 null,
                 new NotificationRecord(
                     42,
@@ -451,7 +465,7 @@ public sealed class ConversationSynthesizerTests
                     NotificationEventFlags.None,
                     NotificationCategory.Social,
                     1,
-                    DateTimeOffset.Parse("2026-03-07T19:15:01Z"),
+                    MapLocalInstant("20260307T111500", 1),
                     "com.apple.MobileSMS.notification",
                     "Ben",
                     null,
@@ -824,7 +838,7 @@ public sealed class ConversationSynthesizerTests
             new(
                 "device-1",
                 true,
-                DateTimeOffset.Parse("2026-03-07T20:15:01Z"),
+                MapLocalInstant("20260307T121500", 1),
                 null,
                 new NotificationRecord(
                     45,
@@ -832,7 +846,7 @@ public sealed class ConversationSynthesizerTests
                     NotificationEventFlags.None,
                     NotificationCategory.Social,
                     1,
-                    DateTimeOffset.Parse("2026-03-07T20:15:01Z"),
+                    MapLocalInstant("20260307T121500", 1),
                     "com.apple.MobileSMS",
                     "Maya",
                     null,
@@ -1699,7 +1713,7 @@ public sealed class ConversationSynthesizerTests
             new(
                 "device-1",
                 true,
-                DateTimeOffset.Parse("2026-03-09T03:45:07Z"),
+                MapLocalInstant("20260308T194507"),
                 null,
                 new NotificationRecord(
                     900,
@@ -1707,7 +1721,7 @@ public sealed class ConversationSynthesizerTests
                     NotificationEventFlags.None,
                     NotificationCategory.Social,
                     1,
-                    DateTimeOffset.Parse("2026-03-09T03:45:07Z"),
+                    MapLocalInstant("20260308T194507"),
                     "com.apple.MobileSMS",
                     "grandma",
                     "To you, mom, dad, ellis",
@@ -1777,7 +1791,7 @@ public sealed class ConversationSynthesizerTests
             new(
                 "device-1",
                 true,
-                DateTimeOffset.Parse("2026-03-09T01:12:37Z"),
+                MapLocalInstant("20260308T181237"),
                 null,
                 new NotificationRecord(
                     901,
@@ -1785,7 +1799,7 @@ public sealed class ConversationSynthesizerTests
                     NotificationEventFlags.None,
                     NotificationCategory.Social,
                     1,
-                    DateTimeOffset.Parse("2026-03-09T01:12:37Z"),
+                    MapLocalInstant("20260308T181237"),
                     "com.apple.MobileSMS.notification",
                     "423-02",
                     null,

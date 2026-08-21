@@ -294,6 +294,32 @@ public sealed class SqliteCacheStore
             CREATE INDEX IF NOT EXISTS idx_notifications_active
             ON notifications(device_id, active, updated_utc DESC);
 
+            CREATE TABLE IF NOT EXISTS notification_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id TEXT NOT NULL,
+                notification_uid INTEGER NOT NULL,
+                received_utc TEXT NOT NULL,
+                app_identifier TEXT NULL,
+                app_display_name TEXT NULL,
+                category TEXT NOT NULL,
+                level TEXT NOT NULL,
+                title TEXT NULL,
+                subtitle TEXT NULL,
+                message TEXT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_notification_history_received
+            ON notification_history(received_utc DESC);
+
+            CREATE TABLE IF NOT EXISTS notification_apps (
+                app_identifier TEXT NOT NULL PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                level TEXT NOT NULL,
+                first_seen_utc TEXT NOT NULL,
+                last_seen_utc TEXT NOT NULL,
+                notification_count INTEGER NOT NULL
+            );
+
             CREATE TABLE IF NOT EXISTS daemon_settings (
                 setting_key TEXT NOT NULL,
                 setting_value TEXT NOT NULL,
@@ -1682,6 +1708,246 @@ public sealed class SqliteCacheStore
         command.Parameters.AddWithValue("$deviceId", deviceId);
         var scalar = await command.ExecuteScalarAsync(cancellationToken);
         return scalar is long count ? checked((int)count) : 0;
+    }
+
+    /// <summary>
+    /// Appends one notification to the durable history log.
+    /// </summary>
+    /// <remarks>
+    /// Append-only with a synthetic key, unlike <c>notifications</c> and <c>ancs_observations</c>,
+    /// which are keyed on the ANCS notification uid. iOS recycles those uids, so both of those
+    /// tables overwrite earlier rows and describe current state rather than history.
+    /// </remarks>
+    public async Task AppendNotificationHistoryAsync(
+        string deviceId,
+        NotificationRecord notification,
+        string appDisplayName,
+        NotificationRuleLevel level,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await ExecuteNonQueryAsync(
+            connection,
+            null,
+            """
+            INSERT INTO notification_history (
+                device_id, notification_uid, received_utc, app_identifier, app_display_name,
+                category, level, title, subtitle, message)
+            VALUES (
+                $deviceId, $notificationUid, $receivedUtc, $appIdentifier, $appDisplayName,
+                $category, $level, $title, $subtitle, $message);
+            """,
+            [
+                ("$deviceId", deviceId),
+                ("$notificationUid", (long)notification.NotificationUid),
+                ("$receivedUtc", notification.ReceivedAtUtc.ToString("O")),
+                ("$appIdentifier", notification.AppIdentifier),
+                ("$appDisplayName", appDisplayName),
+                ("$category", notification.Category.ToString()),
+                ("$level", FormatRuleLevel(level)),
+                ("$title", notification.Title),
+                ("$subtitle", notification.Subtitle),
+                ("$message", notification.Message)
+            ],
+            cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<NotificationHistoryRecord>> GetNotificationHistoryAsync(
+        string? appIdentifier,
+        int limit,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText =
+            $"""
+            SELECT id, device_id, notification_uid, received_utc, app_identifier, app_display_name,
+                   category, level, title, subtitle, message
+            FROM notification_history
+            {(string.IsNullOrWhiteSpace(appIdentifier) ? string.Empty : "WHERE app_identifier = $appIdentifier")}
+            ORDER BY received_utc DESC, id DESC
+            LIMIT $limit;
+            """;
+        command.Parameters.AddWithValue("$limit", limit);
+        if (!string.IsNullOrWhiteSpace(appIdentifier))
+        {
+            command.Parameters.AddWithValue("$appIdentifier", appIdentifier);
+        }
+
+        var history = new List<NotificationHistoryRecord>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            history.Add(
+                new NotificationHistoryRecord(
+                    reader.GetInt64(0),
+                    reader.GetString(1),
+                    (uint)reader.GetInt64(2),
+                    DateTimeOffset.Parse(reader.GetString(3)),
+                    reader.IsDBNull(4) ? null : reader.GetString(4),
+                    reader.IsDBNull(5) ? null : reader.GetString(5),
+                    reader.GetString(6),
+                    ParseRuleLevel(reader.GetString(7)),
+                    reader.IsDBNull(8) ? null : reader.GetString(8),
+                    reader.IsDBNull(9) ? null : reader.GetString(9),
+                    reader.IsDBNull(10) ? null : reader.GetString(10)));
+        }
+
+        return history;
+    }
+
+    /// <summary>Drops history older than the retention window. Returns the number of rows removed.</summary>
+    public async Task<int> PruneNotificationHistoryAsync(TimeSpan retention, CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "DELETE FROM notification_history WHERE received_utc < $cutoff;";
+        command.Parameters.AddWithValue("$cutoff", DateTimeOffset.UtcNow.Subtract(retention).ToString("O"));
+        return await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    public async Task<int> ClearNotificationHistoryAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "DELETE FROM notification_history;";
+        return await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Records that an app sent a notification and returns the rule currently in force for it.
+    /// </summary>
+    /// <remarks>
+    /// Registration happens even for blocked apps: the registry is the only way a bundle
+    /// identifier ever becomes known, so dropping blocked apps from it would make a mute
+    /// impossible to undo through the API.
+    /// </remarks>
+    public async Task<NotificationRuleLevel> RegisterNotificationAppAsync(
+        string appIdentifier,
+        string displayName,
+        CancellationToken cancellationToken)
+    {
+        var now = DateTimeOffset.UtcNow.ToString("O");
+
+        await using var connection = new SqliteConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await ExecuteNonQueryAsync(
+            connection,
+            null,
+            """
+            INSERT INTO notification_apps (
+                app_identifier, display_name, level, first_seen_utc, last_seen_utc, notification_count)
+            VALUES ($appIdentifier, $displayName, 'allow', $now, $now, 1)
+            ON CONFLICT(app_identifier) DO UPDATE SET
+                display_name = excluded.display_name,
+                last_seen_utc = excluded.last_seen_utc,
+                notification_count = notification_apps.notification_count + 1;
+            """,
+            [
+                ("$appIdentifier", appIdentifier),
+                ("$displayName", displayName),
+                ("$now", now)
+            ],
+            cancellationToken);
+
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT level FROM notification_apps WHERE app_identifier = $appIdentifier;";
+        command.Parameters.AddWithValue("$appIdentifier", appIdentifier);
+        var scalar = await command.ExecuteScalarAsync(cancellationToken);
+        return ParseRuleLevel(scalar as string);
+    }
+
+    /// <summary>
+    /// Reads the rule for an app without recording a sighting. Used for the replay burst on
+    /// reconnect, which must still be filtered but must not inflate the app's tally.
+    /// </summary>
+    public async Task<NotificationRuleLevel> GetNotificationRuleAsync(
+        string appIdentifier,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText = "SELECT level FROM notification_apps WHERE app_identifier = $appIdentifier;";
+        command.Parameters.AddWithValue("$appIdentifier", appIdentifier);
+        return ParseRuleLevel(await command.ExecuteScalarAsync(cancellationToken) as string);
+    }
+
+    public async Task<IReadOnlyList<NotificationAppRecord>> GetNotificationAppsAsync(
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText =
+            """
+            SELECT app_identifier, display_name, level, first_seen_utc, last_seen_utc, notification_count
+            FROM notification_apps
+            ORDER BY last_seen_utc DESC;
+            """;
+
+        var apps = new List<NotificationAppRecord>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            apps.Add(
+                new NotificationAppRecord(
+                    reader.GetString(0),
+                    reader.GetString(1),
+                    ParseRuleLevel(reader.GetString(2)),
+                    DateTimeOffset.Parse(reader.GetString(3)),
+                    DateTimeOffset.Parse(reader.GetString(4)),
+                    reader.GetInt64(5)));
+        }
+
+        return apps;
+    }
+
+    /// <summary>
+    /// Sets the rule for an app. Returns false when the app has never notified, since ANCS
+    /// gives no way to know the identifier is real before then.
+    /// </summary>
+    public async Task<bool> SetNotificationRuleAsync(
+        string appIdentifier,
+        NotificationRuleLevel level,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new SqliteConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = connection.CreateCommand();
+        command.CommandText =
+            """
+            UPDATE notification_apps
+            SET level = $level
+            WHERE app_identifier = $appIdentifier;
+            """;
+        command.Parameters.AddWithValue("$level", FormatRuleLevel(level));
+        command.Parameters.AddWithValue("$appIdentifier", appIdentifier);
+        return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
+    }
+
+    private static NotificationRuleLevel ParseRuleLevel(string? value)
+    {
+        return value?.Trim().ToLowerInvariant() switch
+        {
+            "quiet" => NotificationRuleLevel.Quiet,
+            "block" => NotificationRuleLevel.Block,
+            _ => NotificationRuleLevel.Allow
+        };
+    }
+
+    private static string FormatRuleLevel(NotificationRuleLevel level)
+    {
+        return level switch
+        {
+            NotificationRuleLevel.Quiet => "quiet",
+            NotificationRuleLevel.Block => "block",
+            _ => "allow"
+        };
     }
 
     public async Task<ResolvedRecipientRecord?> ResolveRecipientAsync(

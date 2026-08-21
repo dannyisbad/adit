@@ -39,6 +39,11 @@ This is the current local daemon HTTP surface exposed by [src/Adit.Daemon/Progra
 - `GET /v1/contacts`
 - `GET /v1/contacts/search`
 - `GET /v1/notifications`
+- `GET /v1/notifications/apps`
+- `PUT /v1/notifications/apps/{appIdentifier}/rule`
+- `GET /v1/notifications/history`
+- `DELETE /v1/notifications/history`
+- `POST /v1/notifications/{notificationUid:long}/dismiss`
 - `POST /v1/notifications/{notificationUid:long}/actions/{action}`
 - `GET /v1/messages/folders`
 - `GET /v1/messages`

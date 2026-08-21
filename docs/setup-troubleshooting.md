@@ -110,6 +110,25 @@ Fix:
 - Keep the iPhone nearby and unlocked.
 - Run `devices` again and look for a paired classic endpoint for the iPhone.
 
+This matters for notifications too, not just messaging: the sync loop resolves the
+classic target first and stops the ANCS session when it is missing, so a null
+classic target means toasts never start.
+
+Note that Link to Windows does not necessarily name the classic endpoint after
+your phone. It is commonly registered under a vendor-assigned codename, while
+the *LE* endpoint the same phone exposes is named after the phone. Adit resolves
+this automatically by correlating the two through the container ID Windows
+assigns to both endpoints of one physical device, falling back to the only
+paired phone-category endpoint when there is exactly one.
+
+If you have two phones paired, that correlation cannot safely pick one. Run
+`devices`, find the classic endpoint sharing a `containerId` with your phone's LE
+endpoint, and name it explicitly:
+
+```powershell
+$env:ADIT_DEFAULT_NAME_CONTAINS = "<classic endpoint name from devices>"
+```
+
 ### Messaging works but notifications are not ready
 
 Cause:

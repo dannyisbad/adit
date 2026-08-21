@@ -10,6 +10,7 @@ using Adit.Core.Utilities;
 using Adit.Daemon;
 using Adit.Daemon.Services;
 using Microsoft.Extensions.FileProviders;
+using Microsoft.AspNetCore.HostFiltering;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 using Windows.Devices.Enumeration;
 var eventJsonOptions = new JsonSerializerOptions(JsonSerializerDefaults.Web);
@@ -23,6 +24,16 @@ if (builderArgs is null)
 var builder = WebApplication.CreateBuilder(builderArgs);
 
 builder.WebHost.ConfigureKestrel(options => ConfigureLoopbackBinding(options, daemonOptions.ListenUri));
+
+// Enforced in code rather than left to appsettings.json alone. Host filtering is what stops a
+// DNS-rebinding page reaching a loopback-bound daemon: the browser treats the rebound name as
+// same-origin, so the Origin check cannot see it, and every GET endpoint would be readable.
+builder.Services.PostConfigure<HostFilteringOptions>(
+    options => options.AllowedHosts = ["localhost", "127.0.0.1", "[::1]"]);
+
+// Request URLs are logged at Information by default, and /v1/ws and /v1/events accept
+// ?access_token=. Without this the bearer token is printed to stdout on every connection.
+builder.Logging.AddFilter("Microsoft.AspNetCore", LogLevel.Warning);
 builder.Services.AddSingleton(daemonOptions);
 builder.Services.AddSingleton<DeviceCatalog>();
 builder.Services.AddSingleton<BluetoothPairingService>();
@@ -38,12 +49,15 @@ builder.Services.AddSingleton<SqliteCacheStore>();
 builder.Services.AddSingleton<DeviceFusionCoordinator>();
 builder.Services.AddSingleton<RuntimeStateService>();
 builder.Services.AddSingleton<DaemonEventHub>();
+builder.Services.AddSingleton<WindowsToastNotifier>();
+builder.Services.AddSingleton<NotificationHistoryStore>();
 builder.Services.AddSingleton<PhoneLinkEvictionPolicy>();
 builder.Services.AddSingleton<LearnedThreadReranker>();
 builder.Services.AddSingleton<DeviceSyncService>();
 if (!daemonOptions.DisableBackgroundSync)
 {
     builder.Services.AddHostedService(services => services.GetRequiredService<DeviceSyncService>());
+    builder.Services.AddHostedService<SystemWakeMonitor>();
 }
 
 var app = builder.Build();
@@ -101,6 +115,11 @@ var publicEndpoints = new List<string>
     "GET /v1/contacts",
     "GET /v1/contacts/search",
     "GET /v1/notifications",
+    "GET /v1/notifications/apps",
+    "PUT /v1/notifications/apps/{appIdentifier}/rule",
+    "GET /v1/notifications/history",
+    "DELETE /v1/notifications/history",
+    "POST /v1/notifications/{notificationUid}/dismiss",
     "POST /v1/notifications/{notificationUid}/actions/{action}",
     "GET /v1/messages/folders",
     "GET /v1/messages",
@@ -296,7 +315,17 @@ app.MapGet(
             {
                 runtime,
                 setup = CapabilitySnapshotBuilder.BuildSetup(runtime, daemonOptions),
-                doctor = CapabilitySnapshotBuilder.BuildDoctor(runtime, daemonOptions)
+                doctor = CapabilitySnapshotBuilder.BuildDoctor(runtime, daemonOptions),
+                // A malformed config file is swallowed at load and the daemon boots on defaults,
+                // so this is the only way to tell "no file" from "file present but not applying".
+                configFile = daemonOptions.ConfigFilePath,
+                notificationDelivery = new
+                {
+                    toasts = daemonOptions.EnableWindowsToasts,
+                    reverseClear = daemonOptions.EnableReverseClear,
+                    history = daemonOptions.EnableNotificationHistory,
+                    historyRetentionDays = daemonOptions.NotificationHistoryRetentionDays
+                }
             });
     });
 
@@ -425,32 +454,66 @@ app.MapGet(
         }
 
         using var socket = await context.WebSockets.AcceptWebSocketAsync();
-        await WriteWebSocketAsync(
-            socket,
-            new DaemonEventRecord(
-                0,
-                DateTimeOffset.UtcNow,
-                "hello",
-                new
-                {
-                    runtime = runtimeStateService.GetSnapshot()
-                }),
-            cancellationToken);
 
-        await using var subscription = eventHub.Subscribe(cancellationToken);
-        await foreach (var item in subscription.Reader.ReadAllAsync(cancellationToken))
+        // The send loop below only wakes when an event is published, so on its own it never
+        // observes a client close frame: a closed tab would hold its connection and its hub
+        // subscription until the next event happened to come along. Drain the receive side
+        // concurrently so a disconnect cancels the loop immediately.
+        using var connectionClosed = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var receiveLoop = DrainWebSocketAsync(socket, connectionClosed);
+
+        try
         {
-            if (socket.State != WebSocketState.Open)
-            {
-                break;
-            }
+            await WriteWebSocketAsync(
+                socket,
+                new DaemonEventRecord(
+                    0,
+                    DateTimeOffset.UtcNow,
+                    "hello",
+                    new
+                    {
+                        runtime = runtimeStateService.GetSnapshot()
+                    }),
+                connectionClosed.Token);
 
-            await WriteWebSocketAsync(socket, item, cancellationToken);
+            await using var subscription = eventHub.Subscribe(connectionClosed.Token);
+            await foreach (var item in subscription.Reader.ReadAllAsync(connectionClosed.Token))
+            {
+                if (socket.State != WebSocketState.Open)
+                {
+                    break;
+                }
+
+                await WriteWebSocketAsync(socket, item, connectionClosed.Token);
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Client disconnected or the host is shutting down.
+        }
+        catch (WebSocketException)
+        {
+            // Peer vanished mid-write.
+        }
+        finally
+        {
+            await connectionClosed.CancelAsync();
+            await receiveLoop;
         }
 
         if (socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
         {
-            await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", cancellationToken);
+            try
+            {
+                using var closeTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "bye", closeTimeout.Token);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (WebSocketException)
+            {
+            }
         }
     });
 
@@ -630,7 +693,7 @@ app.MapGet(
             return Results.NotFound(new { error = "No cached or paired target matched the requested device." });
         }
 
-        var contacts = await cacheStore.SearchContactsAsync(target.Id, query, limit is > 0 ? limit.Value : 20, cancellationToken);
+        var contacts = await cacheStore.SearchContactsAsync(target.Id, query, limit is > 0 ? Math.Min(limit.Value, 500) : 20, cancellationToken);
         return Results.Ok(new { target, count = contacts.Count, contacts });
     });
 
@@ -657,9 +720,122 @@ app.MapGet(
             target.Id,
             activeOnly ?? true,
             appIdentifier,
-            limit is > 0 ? limit.Value : 50,
+            limit is > 0 ? Math.Min(limit.Value, 500) : 50,
             cancellationToken);
         return Results.Ok(new { target, count = notifications.Count, notifications });
+    });
+
+app.MapGet(
+    "/v1/notifications/apps",
+    async (SqliteCacheStore cacheStore, CancellationToken cancellationToken) =>
+    {
+        var apps = await cacheStore.GetNotificationAppsAsync(cancellationToken);
+        return Results.Ok(new { count = apps.Count, apps });
+    });
+
+app.MapPut(
+    "/v1/notifications/apps/{appIdentifier}/rule",
+    async Task<IResult> (
+        string appIdentifier,
+        NotificationRuleRequest request,
+        SqliteCacheStore cacheStore,
+        DaemonEventHub eventHub,
+        CancellationToken cancellationToken) =>
+    {
+        if (!TryParseRuleLevel(request.Level, out var level))
+        {
+            return Results.BadRequest(new { error = "level must be one of: allow, quiet, block." });
+        }
+
+        if (!await cacheStore.SetNotificationRuleAsync(appIdentifier, level, cancellationToken))
+        {
+            // ANCS only reveals a bundle identifier once that app has notified, so an unknown
+            // identifier is far more likely to be a typo than a real app to pre-configure.
+            return Results.NotFound(
+                new
+                {
+                    error = "Unknown app identifier. An app must send at least one notification "
+                        + "before a rule can be set for it.",
+                    apps = "/v1/notifications/apps"
+                });
+        }
+
+        eventHub.Publish(
+            "notifications.rule_changed",
+            new
+            {
+                appIdentifier,
+                level = level.ToString().ToLowerInvariant()
+            });
+
+        return Results.Ok(new { appIdentifier, level = level.ToString().ToLowerInvariant() });
+    });
+
+app.MapGet(
+    "/v1/notifications/history",
+    async Task<IResult> (
+        string? appIdentifier,
+        int? limit,
+        NotificationHistoryStore historyStore,
+        CancellationToken cancellationToken) =>
+    {
+        if (!historyStore.IsEnabled)
+        {
+            return Results.Ok(
+                new
+                {
+                    enabled = false,
+                    count = 0,
+                    history = Array.Empty<object>(),
+                    hint = "Set ADIT_ENABLE_NOTIFICATION_HISTORY=true to record notification history."
+                });
+        }
+
+        var history = await historyStore.GetAsync(
+            appIdentifier,
+            limit is > 0 ? Math.Min(limit.Value, 500) : 100,
+            cancellationToken);
+
+        return Results.Ok(
+            new
+            {
+                enabled = true,
+                retentionDays = (int)historyStore.Retention.TotalDays,
+                count = history.Count,
+                history
+            });
+    });
+
+app.MapDelete(
+    "/v1/notifications/history",
+    async (NotificationHistoryStore historyStore, CancellationToken cancellationToken) =>
+    {
+        var removed = await historyStore.ClearAsync(cancellationToken);
+        return Results.Ok(new { removed });
+    });
+
+app.MapPost(
+    "/v1/notifications/{notificationUid:long}/dismiss",
+    async Task<IResult> (
+        long notificationUid,
+        AncsSession ancsSession,
+        CancellationToken cancellationToken) =>
+    {
+        if (notificationUid <= 0 || notificationUid > uint.MaxValue)
+        {
+            return Results.BadRequest(new { error = "notificationUid must be a positive 32-bit integer." });
+        }
+
+        // ANCS has no distinct "clear" verb: the negative action is what iOS's own
+        // swipe-to-dismiss performs, so it is what clearing maps onto.
+        var cleared = await ancsSession.PerformActionAsync(
+            (uint)notificationUid,
+            NotificationAction.Negative,
+            cancellationToken);
+
+        return cleared
+            ? Results.Ok(new { notificationUid, dismissed = true })
+            : Results.StatusCode(StatusCodes.Status409Conflict);
     });
 
 app.MapPost(
@@ -795,7 +971,7 @@ app.MapGet(
             target.Id,
             folder,
             resolvedConversationId,
-            limit is > 0 ? limit.Value : 50,
+            limit is > 0 ? Math.Min(limit.Value, 500) : 50,
             cancellationToken);
         return Results.Ok(new { target, conversationId = resolvedConversationId, count = messages.Count, messages });
     });
@@ -817,7 +993,7 @@ app.MapGet(
             return Results.NotFound(new { error = "No cached target matched the requested device." });
         }
 
-        var conversations = await cacheStore.GetConversationsAsync(target.Id, limit is > 0 ? limit.Value : 50, cancellationToken);
+        var conversations = await cacheStore.GetConversationsAsync(target.Id, limit is > 0 ? Math.Min(limit.Value, 500) : 50, cancellationToken);
         return Results.Ok(new { target, count = conversations.Count, conversations });
     });
 
@@ -1269,6 +1445,8 @@ static async Task<BluetoothEndpointRecord?> ResolveClassicTargetAsync(
 {
     if (!string.IsNullOrWhiteSpace(deviceId) || !string.IsNullOrWhiteSpace(nameContains))
     {
+        // Caller-supplied filter: no sole-device fallback. Resolving a named device to a
+        // different one would, on /v1/messages/send, send the message from the wrong phone.
         return await deviceCatalog.SelectClassicTargetAsync(deviceId, nameContains);
     }
 
@@ -1278,7 +1456,10 @@ static async Task<BluetoothEndpointRecord?> ResolveClassicTargetAsync(
         return runtimeTarget;
     }
 
-    return await deviceCatalog.SelectClassicTargetAsync(null, daemonOptions.DefaultNameContains);
+    return await deviceCatalog.SelectClassicTargetAsync(
+        null,
+        daemonOptions.DefaultNameContains,
+        allowSoleDeviceFallback: true);
 }
 
 static async Task<(ResolvedMessagePlan? Plan, string? Error, int StatusCode)> ResolveMessagePlanAsync(
@@ -1474,6 +1655,25 @@ async Task WriteSseAsync(
     await context.Response.Body.FlushAsync(cancellationToken);
 }
 
+bool TryParseRuleLevel(string? value, out NotificationRuleLevel level)
+{
+    switch (value?.Trim().ToLowerInvariant())
+    {
+        case "allow":
+            level = NotificationRuleLevel.Allow;
+            return true;
+        case "quiet":
+            level = NotificationRuleLevel.Quiet;
+            return true;
+        case "block":
+            level = NotificationRuleLevel.Block;
+            return true;
+        default:
+            level = NotificationRuleLevel.Allow;
+            return false;
+    }
+}
+
 async Task WriteWebSocketAsync(
     WebSocket socket,
     DaemonEventRecord item,
@@ -1481,6 +1681,40 @@ async Task WriteWebSocketAsync(
 {
     var payload = JsonSerializer.SerializeToUtf8Bytes(item, eventJsonOptions);
     await socket.SendAsync(payload, WebSocketMessageType.Text, true, cancellationToken);
+}
+
+// Clients are not expected to send anything, but the receive side still has to be pumped for
+// the socket to notice a close frame. Signals `connectionClosed` once the peer goes away.
+static async Task DrainWebSocketAsync(WebSocket socket, CancellationTokenSource connectionClosed)
+{
+    var buffer = new byte[512];
+    try
+    {
+        while (socket.State == WebSocketState.Open)
+        {
+            var result = await socket.ReceiveAsync(buffer, connectionClosed.Token);
+            if (result.MessageType == WebSocketMessageType.Close)
+            {
+                break;
+            }
+        }
+    }
+    catch (OperationCanceledException)
+    {
+    }
+    catch (WebSocketException)
+    {
+    }
+    finally
+    {
+        try
+        {
+            await connectionClosed.CancelAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
 }
 
 public partial class Program

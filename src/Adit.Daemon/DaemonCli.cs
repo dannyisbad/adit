@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Net.Http;
 using System.Text.Json;
+using Adit.Core.Models;
 using Adit.Core.Services;
 using Adit.Core.Utilities;
 using Adit.Daemon.Services;
@@ -82,6 +83,9 @@ internal static class DaemonCli
             case "notifications-disable":
                 await PrintRemoteJsonAsync(options.ListenUrl, options.AuthToken, "/v1/notifications/disable", HttpMethod.Post, cancellationToken);
                 return null;
+            case "toast-test":
+                RaiseTestToast(options);
+                return null;
             default:
                 Console.Error.WriteLine($"Unknown adit daemon command: {command}");
                 Console.Error.WriteLine();
@@ -89,6 +93,44 @@ internal static class DaemonCli
                 Environment.ExitCode = 1;
                 return null;
         }
+    }
+
+    private static void RaiseTestToast(DaemonOptions options)
+    {
+        if (!options.EnableWindowsToasts)
+        {
+            Console.Error.WriteLine("Windows toasts are disabled. Unset ADIT_ENABLE_WINDOWS_TOASTS or set it to true.");
+            Environment.ExitCode = 1;
+            return;
+        }
+
+        var notifier = new WindowsToastNotifier(
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<WindowsToastNotifier>.Instance,
+            options);
+
+        notifier.Show(
+            new NotificationRecord(
+                NotificationUid: 0,
+                EventKind: NotificationEventKind.Added,
+                EventFlags: NotificationEventFlags.None,
+                Category: NotificationCategory.Social,
+                CategoryCount: 1,
+                ReceivedAtUtc: DateTimeOffset.UtcNow,
+                AppIdentifier: "com.apple.MobileSMS",
+                Title: "Adit",
+                Subtitle: null,
+                Message: "Toast delivery is working. iPhone notifications will appear here.",
+                MessageSize: null,
+                Date: null,
+                PositiveActionLabel: null,
+                NegativeActionLabel: null,
+                Attributes: new Dictionary<string, string>()));
+
+        Console.WriteLine("Raised a test toast.");
+        Console.WriteLine($"AppUserModelID: {WindowsToastNotifier.Aumid}");
+        Console.WriteLine();
+        Console.WriteLine("If nothing appeared, check Settings > System > Notifications for 'Adit',");
+        Console.WriteLine("and confirm Focus assist / Do not disturb is off.");
     }
 
     private static void PrintHelp()
@@ -110,6 +152,7 @@ internal static class DaemonCli
         Console.WriteLine("  notifications-check    Trigger POST /v1/notifications/check on the running daemon.");
         Console.WriteLine("  notifications-enable   Trigger POST /v1/notifications/enable on the running daemon.");
         Console.WriteLine("  notifications-disable  Trigger POST /v1/notifications/disable on the running daemon.");
+        Console.WriteLine("  toast-test             Raise a sample Windows toast to verify notification delivery.");
         Console.WriteLine("  open                   Open the daemon UI or root endpoint in the default browser.");
         Console.WriteLine("  help                   Show this help.");
         Console.WriteLine();
@@ -131,11 +174,11 @@ internal static class DaemonCli
         var catalog = new DeviceCatalog();
         var classicEndpoints = await catalog.ListPairedBluetoothEndpointsAsync();
         var leDevices = await catalog.ListPairedBluetoothLeDevicesAsync();
-        var defaultClassicTarget = await catalog.SelectClassicTargetAsync(null, options.DefaultNameContains);
+        var defaultClassicTarget = await catalog.SelectClassicTargetAsync(null, options.DefaultNameContains, allowSoleDeviceFallback: true);
         var defaultLeTarget = await catalog.SelectLeTargetAsync(
             null,
             defaultClassicTarget?.ContainerId,
-            options.DefaultNameContains);
+            string.IsNullOrWhiteSpace(defaultClassicTarget?.ContainerId) ? options.DefaultNameContains : null);
 
         PrintJson(
             new
@@ -158,11 +201,11 @@ internal static class DaemonCli
         var processCatalog = new PhoneLinkProcessCatalog();
         var classicEndpoints = await catalog.ListPairedBluetoothEndpointsAsync();
         var leDevices = await catalog.ListPairedBluetoothLeDevicesAsync();
-        var defaultClassicTarget = await catalog.SelectClassicTargetAsync(null, options.DefaultNameContains);
+        var defaultClassicTarget = await catalog.SelectClassicTargetAsync(null, options.DefaultNameContains, allowSoleDeviceFallback: true);
         var defaultLeTarget = await catalog.SelectLeTargetAsync(
             null,
             defaultClassicTarget?.ContainerId,
-            options.DefaultNameContains);
+            string.IsNullOrWhiteSpace(defaultClassicTarget?.ContainerId) ? options.DefaultNameContains : null);
 
         var runtime = new RuntimeStateService().GetSnapshot();
         var nextSteps = new List<string>();
@@ -193,6 +236,14 @@ internal static class DaemonCli
                 listenUrl = options.ListenUrl,
                 packageIdentity = PackageIdentitySnapshot.Capture(),
                 setup = CapabilitySnapshotBuilder.BuildSetup(runtime, options),
+                configFile = options.ConfigFilePath,
+                notificationDelivery = new
+                {
+                    toasts = options.EnableWindowsToasts,
+                    reverseClear = options.EnableReverseClear,
+                    history = options.EnableNotificationHistory,
+                    historyRetentionDays = options.NotificationHistoryRetentionDays
+                },
                 options = new
                 {
                     options.DefaultNameContains,

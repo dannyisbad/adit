@@ -34,6 +34,14 @@ public sealed class DaemonOptions
 
     public bool EnableAncsByDefault { get; init; } = false;
 
+    public bool EnableWindowsToasts { get; init; } = true;
+
+    public bool EnableReverseClear { get; init; } = true;
+
+    public bool EnableNotificationHistory { get; init; } = false;
+
+    public int NotificationHistoryRetentionDays { get; init; } = 30;
+
     public bool EnableExperimentalPairingApi { get; init; } = false;
 
     public string? AuthToken { get; init; }
@@ -71,15 +79,22 @@ public sealed class DaemonOptions
 
     public int ThreadChooserHistoryTurns { get; init; } = 8;
 
+    /// <summary>The JSON settings file that was loaded, or null when running on environment only.</summary>
+    public string? ConfigFilePath { get; init; }
+
     public static DaemonOptions FromEnvironment()
     {
+        // Re-read the file on every call rather than trusting the static initializer, so a
+        // changed ADIT_CONFIG_PATH is honoured instead of being frozen at first touch.
+        config = DaemonConfigFile.Load();
         var encryptDatabaseAtRest = ParseBool("ADIT_ENCRYPT_DB_AT_REST", true);
 
         return new DaemonOptions
         {
-            ListenUrl = NormalizeListenUrl(Environment.GetEnvironmentVariable("ADIT_URL")),
-            DefaultNameContains = Environment.GetEnvironmentVariable("ADIT_DEFAULT_NAME_CONTAINS") ?? "iPhone",
-            DatabasePath = Environment.GetEnvironmentVariable("ADIT_DB_PATH")
+            ConfigFilePath = config.Path,
+            ListenUrl = NormalizeListenUrl(ReadSetting("ADIT_URL")),
+            DefaultNameContains = ReadSetting("ADIT_DEFAULT_NAME_CONTAINS") ?? "iPhone",
+            DatabasePath = ReadSetting("ADIT_DB_PATH")
                 ?? Path.Combine(
                     Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                     "Adit",
@@ -92,29 +107,33 @@ public sealed class DaemonOptions
             MessageCacheLimit = ParseInt("ADIT_MESSAGE_CACHE_LIMIT", 1000),
             AutoEvictPhoneLink = ParseBool("ADIT_AUTO_EVICT_PHONE_LINK", true),
             EnableAncsByDefault = ParseBool("ADIT_ENABLE_ANCS_BY_DEFAULT", false),
+            EnableWindowsToasts = ParseBool("ADIT_ENABLE_WINDOWS_TOASTS", true),
+            EnableReverseClear = ParseBool("ADIT_ENABLE_REVERSE_CLEAR", true),
+            EnableNotificationHistory = ParseBool("ADIT_ENABLE_NOTIFICATION_HISTORY", false),
+            NotificationHistoryRetentionDays = ParseInt("ADIT_NOTIFICATION_HISTORY_RETENTION_DAYS", 30),
             EnableExperimentalPairingApi = ParseBool("ADIT_ENABLE_EXPERIMENTAL_PAIRING_API", false),
-            AuthToken = NormalizeOptionalValue(Environment.GetEnvironmentVariable("ADIT_AUTH_TOKEN")),
+            AuthToken = NormalizeOptionalValue(ReadSetting("ADIT_AUTH_TOKEN")),
             EventBufferSize = ParseInt("ADIT_EVENT_BUFFER_SIZE", 200),
             DisableBackgroundSync = ParseBool("ADIT_DISABLE_BACKGROUND_SYNC", false),
             EnableLearnedThreadChooser = ParseBool("ADIT_ENABLE_LEARNED_THREAD_CHOOSER", false),
-            ThreadChooserPythonPath = Environment.GetEnvironmentVariable("ADIT_THREAD_CHOOSER_PYTHON")
+            ThreadChooserPythonPath = ReadSetting("ADIT_THREAD_CHOOSER_PYTHON")
                 ?? Path.Combine(
                     RepoRoot,
                     ".venv-threadmodel",
                     "Scripts",
                     "python.exe"),
-            ThreadChooserScriptPath = Environment.GetEnvironmentVariable("ADIT_THREAD_CHOOSER_SCRIPT")
+            ThreadChooserScriptPath = ReadSetting("ADIT_THREAD_CHOOSER_SCRIPT")
                 ?? Path.Combine(
                     RepoRoot,
                     "training",
                     "thread_scoring_sidecar.py"),
-            ThreadChooserCheckpointPath = Environment.GetEnvironmentVariable("ADIT_THREAD_CHOOSER_CHECKPOINT")
+            ThreadChooserCheckpointPath = ReadSetting("ADIT_THREAD_CHOOSER_CHECKPOINT")
                 ?? Path.Combine(
                     RepoRoot,
                     "training",
                     "models",
                     "thread-chooser-learned-optin-qwen3-1.7b.pt"),
-            ThreadChooserModelName = Environment.GetEnvironmentVariable("ADIT_THREAD_CHOOSER_MODEL")
+            ThreadChooserModelName = ReadSetting("ADIT_THREAD_CHOOSER_MODEL")
                 ?? "Qwen/Qwen3-1.7B-Base",
             ThreadChooserPort = ParseInt("ADIT_THREAD_CHOOSER_PORT", 5048),
             ThreadChooserMaxCandidates = ParseInt("ADIT_THREAD_CHOOSER_MAX_CANDIDATES", 6),
@@ -122,16 +141,28 @@ public sealed class DaemonOptions
         };
     }
 
+    private static DaemonConfigFile config = DaemonConfigFile.Load();
+
+    /// <summary>
+    /// Resolves one setting: the environment first, then the JSON file. Environment variables win,
+    /// so an operator can always override a deployed config from a shell.
+    /// </summary>
+    private static string? ReadSetting(string name)
+    {
+        var fromEnvironment = Environment.GetEnvironmentVariable(name);
+        return string.IsNullOrWhiteSpace(fromEnvironment) ? config.Read(name) : fromEnvironment;
+    }
+
     private static int ParseInt(string name, int fallback)
     {
-        return int.TryParse(Environment.GetEnvironmentVariable(name), out var value) && value > 0
+        return int.TryParse(ReadSetting(name), out var value) && value > 0
             ? value
             : fallback;
     }
 
     private static bool ParseBool(string name, bool fallback)
     {
-        return bool.TryParse(Environment.GetEnvironmentVariable(name), out var value)
+        return bool.TryParse(ReadSetting(name), out var value)
             ? value
             : fallback;
     }
