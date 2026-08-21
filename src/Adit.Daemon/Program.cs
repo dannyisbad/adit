@@ -46,6 +46,7 @@ builder.Services.AddSingleton<DeviceSyncService>();
 if (!daemonOptions.DisableBackgroundSync)
 {
     builder.Services.AddHostedService(services => services.GetRequiredService<DeviceSyncService>());
+    builder.Services.AddHostedService<SystemWakeMonitor>();
 }
 
 var app = builder.Build();
